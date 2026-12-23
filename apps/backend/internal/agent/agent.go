@@ -11,19 +11,24 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/auth"
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/clock"
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/idgen"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/llm"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/model"
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/repository"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/tools"
 )
 
 // Memory is the checkpoint: everything needed to continue after a crash.
 type Memory struct {
-	Planned     bool            `json:"planned"`
-	PlanProblem string          `json:"plan_problem,omitempty"` // why the first plan was rejected
-	Plan        []PlanStep      `json:"plan,omitempty"`
-	Results     []Result        `json:"results,omitempty"`
-	Pending     *tools.Proposal `json:"pending,omitempty"` // accepted, but not run yet
+	Planned     bool       `json:"planned"`
+	PlanProblem string     `json:"plan_problem,omitempty"` // why the first plan was rejected
+	Plan        []PlanStep `json:"plan,omitempty"`
+	Results     []Result   `json:"results,omitempty"`
+	Pending     *Pending   `json:"pending,omitempty"` // accepted, but not finished
 }
 
 type Result struct {
@@ -44,18 +49,31 @@ const (
 	StepTool   = "tool"
 )
 
-type Agent struct {
-	provider llm.Provider
-	price    llm.Price
-	registry *tools.Registry
+// Actions reads what the database holds about a proposed action.
+type Actions interface {
+	Load(ctx context.Context, tenantID string, callID uuid.UUID, orderID string) (*repository.Known, error)
 }
 
-func New(provider llm.Provider, registry *tools.Registry) (*Agent, error) {
-	price, err := llm.PriceOf(provider.Model())
+type Deps struct {
+	Provider    llm.Provider
+	Registry    *tools.Registry
+	Actions     Actions
+	Clock       clock.Clock
+	IDs         idgen.Generator
+	ApprovalTTL time.Duration
+}
+
+type Agent struct {
+	deps  Deps
+	price llm.Price
+}
+
+func New(d Deps) (*Agent, error) {
+	price, err := llm.PriceOf(d.Provider.Model())
 	if err != nil {
 		return nil, err
 	}
-	return &Agent{provider: provider, price: price, registry: registry}, nil
+	return &Agent{deps: d, price: price}, nil
 }
 
 func (a *Agent) CallBudget() model.Budget { return CallBudget(a.price) }
@@ -112,7 +130,7 @@ func (a *Agent) plan(ctx context.Context, run *model.Run, m *Memory) (*model.Com
 	}
 	steps, problem := []PlanStep(nil), errors.New(reply.Problem)
 	if reply.Problem == "" {
-		steps, problem = parsePlan(reply.Text, a.registry, callerOf(run))
+		steps, problem = parsePlan(reply.Text, a.deps.Registry, callerOf(run))
 	}
 	if problem != nil && m.PlanProblem == "" {
 		m.PlanProblem = problem.Error() // one attempt to correct it
@@ -169,12 +187,12 @@ func (a *Agent) read(ctx context.Context, run *model.Run, p tools.Proposal) Resu
 			r.Data, r.Error = nil, &tools.Error{Code: tools.CodeInternal, Message: "The tool failed"}
 		}
 	}()
-	call, denied := a.registry.Authorize(callerOf(run), p)
+	call, denied := a.deps.Registry.Authorize(callerOf(run), p)
 	if denied != nil {
 		r.Error = denied
 		return r
 	}
-	r.Data, r.Error = a.registry.Read(ctx, call)
+	r.Data, r.Error = a.deps.Registry.Read(ctx, call)
 	return r
 }
 
@@ -188,7 +206,7 @@ func toolEvent(r *Result) model.NewEvent {
 // act lets the model choose one tool call or the final reply.
 func (a *Agent) act(ctx context.Context, run *model.Run, m *Memory) (*model.Commit, error) {
 	caller := callerOf(run)
-	reply, c, err := a.call(ctx, run, m, StepAct, &llm.Request{Purpose: llm.PurposeAct, System: systemPrompt, Tools: a.registry.For(caller.Role)})
+	reply, c, err := a.call(ctx, run, m, StepAct, &llm.Request{Purpose: llm.PurposeAct, System: systemPrompt, Tools: a.deps.Registry.For(caller.Role)})
 	if reply == nil {
 		return c, err
 	}
@@ -197,14 +215,18 @@ func (a *Agent) act(ctx context.Context, run *model.Run, m *Memory) (*model.Comm
 		c, err = next(m, StepAct, true)
 	case reply.ToolCall != nil:
 		p := tools.Proposal{Tool: reply.ToolCall.Name, Args: reply.ToolCall.Args}
-		call, denied := a.registry.Authorize(caller, p)
+		call, denied := a.deps.Registry.Authorize(caller, p)
 		if denied != nil {
 			// The refused arguments are not kept: they can be of any size and shape.
 			m.Results = append(m.Results, Result{Tool: truncate(p.Tool, 64), Error: denied})
 			c, err = next(m, StepAct, true, model.NewEvent{Type: model.EventToolDenied, Data: map[string]string{"tool": truncate(p.Tool, 64), "code": denied.Code}})
 			break
 		}
-		m.Pending = &tools.Proposal{Tool: call.Name(), Args: call.Args()}
+		id, idErr := a.deps.IDs.New()
+		if idErr != nil {
+			return nil, fmt.Errorf("create action id: %w", idErr)
+		}
+		m.Pending = &Pending{Proposal: tools.Proposal{Tool: call.Name(), Args: call.Args()}, ID: id}
 		c, err = next(m, StepAct, false)
 	default:
 		// The text is only ever stored as the reply, whatever it says about the run's state.
@@ -215,16 +237,6 @@ func (a *Agent) act(ctx context.Context, run *model.Run, m *Memory) (*model.Comm
 		}
 	}
 	return withCall(c, reply.record), err
-}
-
-func (a *Agent) runPending(ctx context.Context, run *model.Run, m *Memory) (*model.Commit, error) {
-	result := a.read(ctx, run, *m.Pending)
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	m.Pending = nil
-	m.Results = append(m.Results, result)
-	return next(m, StepTool, false, toolEvent(&result))
 }
 
 type reply struct {
@@ -242,7 +254,7 @@ func (a *Agent) call(ctx context.Context, run *model.Run, m *Memory, kind string
 		return nil, nil, err
 	}
 	r.Sections = sections
-	input, err := a.provider.CountInput(ctx, r)
+	input, err := a.deps.Provider.CountInput(ctx, r)
 	if err != nil {
 		return a.failedCall(ctx, m, kind, false, err)
 	}
@@ -258,14 +270,14 @@ func (a *Agent) call(ctx context.Context, run *model.Run, m *Memory, kind string
 		return nil, &model.Commit{State: model.StateFailed, ErrorCode: code}, nil
 	}
 	start := time.Now()
-	res, err := a.provider.Complete(ctx, r)
+	res, err := a.deps.Provider.Complete(ctx, r)
 	if err != nil {
 		var e *llm.Error
 		lost := !errors.As(err, &e) || e.Kind == llm.ErrorUnknown
 		return a.failedCall(ctx, m, kind, lost, err)
 	}
 	return &reply{Response: res, record: model.LLMCall{
-		Model: a.provider.Model(), Purpose: string(r.Purpose),
+		Model: a.deps.Provider.Model(), Purpose: string(r.Purpose),
 		Input: res.Usage.Input, CacheRead: res.Usage.CacheRead, CacheWrite: res.Usage.CacheWrite, Output: res.Usage.Output,
 		Cost: a.price.Cost(res.Usage), Latency: time.Since(start),
 	}}, nil, nil

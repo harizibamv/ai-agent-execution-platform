@@ -171,7 +171,7 @@ Differences from diagram 3:
 
 **A run with an unresolved operation cannot end as COMPLETED, CANCELLED or TIMED_OUT.** Cancel and deadline set a flag, and the outcome of the refund is settled first. Otherwise a customer could see "cancelled" after money had moved.
 
-Other levels: step `PENDING → RUNNING → DONE | FAILED | SKIPPED`; tool call `PROPOSED → AUTHORIZED | DENIED`, `AUTHORIZED → DISPATCHED → SUCCEEDED | FAILED | UNKNOWN`, `UNKNOWN → SUCCEEDED | FAILED | DISPATCHED`; approval `REQUESTED → APPROVED | REJECTED | EXPIRED`, `APPROVED → CONSUMED`.
+Other levels: step `PENDING → RUNNING → DONE | FAILED | SKIPPED`; tool call `PROPOSED → DISPATCHED | DENIED` (PROPOSED only while it waits for an approval), `DISPATCHED → SUCCEEDED | FAILED | UNKNOWN`, `UNKNOWN → SUCCEEDED | FAILED`; approval `REQUESTED → APPROVED | REJECTED | EXPIRED`, `APPROVED → CONSUMED`.
 
 ## 5. Execution protocol
 
@@ -211,7 +211,7 @@ A failure before dispatch returns a structured error to the model and nothing ru
 
 ### Refund protocol
 
-1. **Transaction A:** lock the order (`pg_advisory_xact_lock` on tenant and order), re-run policy, consume the approval if one is needed, write the operation as DISPATCHED, move the run to WAITING_FOR_TOOL.
+1. **Transaction A:** lock the order (`pg_advisory_xact_lock` on tenant and order), check that the refunds which the policy check assumed are still the current ones (if not, the step is repeated), consume the approval if one is needed, write the operation as DISPATCHED, move the run to WAITING_FOR_TOOL.
 2. Call the provider with `Idempotency-Key = tool_call_id`.
 3. **Transaction B:** record the result, checkpoint, return to RUNNING.
 
@@ -231,7 +231,7 @@ A failure before dispatch returns a structured error to the model and nothing ru
 | Check | Rule |
 |---|---|
 | Ownership | The order belongs to this tenant and to the customer the run is for |
-| Eligibility | 30–59 min late: up to 25% of the order. 60 min or more: up to 50%. Missing item: that item's price |
+| Eligibility | 30–59 min late: up to 25% of the order. 60 min or more: up to 50%. Missing item: that item's price. Earlier refunds for the same reason count, so one delay is compensated once |
 | Order ceiling | All refunds on the order, including those in flight, ≤ amount paid |
 | Hard cap | ₹2,000 per refund, whoever approves |
 | Approval | Needed when the order's **cumulative** refunds exceed ₹500, so two ₹400 refunds cannot avoid it |

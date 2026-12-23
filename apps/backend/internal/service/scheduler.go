@@ -5,6 +5,7 @@ import (
 	"math/rand/v2"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 	"golang.org/x/sync/errgroup"
 
@@ -19,6 +20,11 @@ type OutboxPublisher interface {
 	Publish(ctx context.Context, m model.OutboxMessage) error
 }
 
+// ActionFinder asks a provider whether an action was carried out. The answer is empty when it was not.
+type ActionFinder interface {
+	Find(ctx context.Context, tool, tenantID string, id uuid.UUID) (string, error)
+}
+
 // Scheduler runs background jobs. Several instances can run at once.
 type Scheduler struct {
 	cfg         config.SchedulerConfig
@@ -26,6 +32,7 @@ type Scheduler struct {
 	maintenance *repository.MaintenanceRepository
 	recovery    *repository.RecoveryRepository
 	publisher   OutboxPublisher
+	finder      ActionFinder
 	clock       clock.Clock
 	metrics     *telemetry.Metrics
 	log         *zerolog.Logger
@@ -33,9 +40,9 @@ type Scheduler struct {
 
 func NewScheduler(
 	cfg config.SchedulerConfig, outbox *repository.OutboxRepository, maintenance *repository.MaintenanceRepository,
-	recovery *repository.RecoveryRepository, publisher OutboxPublisher, clk clock.Clock, metrics *telemetry.Metrics, log *zerolog.Logger,
+	recovery *repository.RecoveryRepository, publisher OutboxPublisher, finder ActionFinder, clk clock.Clock, metrics *telemetry.Metrics, log *zerolog.Logger,
 ) *Scheduler {
-	return &Scheduler{cfg: cfg, outbox: outbox, maintenance: maintenance, recovery: recovery, publisher: publisher, clock: clk, metrics: metrics, log: log}
+	return &Scheduler{cfg: cfg, outbox: outbox, maintenance: maintenance, recovery: recovery, publisher: publisher, finder: finder, clock: clk, metrics: metrics, log: log}
 }
 
 const (
@@ -45,6 +52,10 @@ const (
 	maintenanceInterval = time.Hour
 	expiredKeysPerRun   = 10_000
 	recoveryBatch       = 200
+	reconcileInterval   = 10 * time.Second
+	// reconcileEvery is the pause between two questions about the same action.
+	reconcileEvery = time.Minute
+	reconcileBatch = 20
 )
 
 // Run blocks until ctx is cancelled and the current jobs have finished.
@@ -55,6 +66,8 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	g.Go(func() error { return s.loop(ctx, "recovery", s.cfg.RecoveryInterval, s.recoverExpired) })
 	g.Go(func() error { return s.loop(ctx, "redispatch", s.cfg.RecoveryInterval, s.redispatch) })
 	g.Go(func() error { return s.loop(ctx, "stop_parked", s.cfg.RecoveryInterval, s.stopParked) })
+	g.Go(func() error { return s.loop(ctx, "expire_approvals", s.cfg.RecoveryInterval, s.expireApprovals) })
+	g.Go(func() error { return s.loop(ctx, "reconcile", reconcileInterval, s.Reconcile) })
 	g.Go(func() error { return s.loop(ctx, "maintenance", maintenanceInterval, s.maintain) })
 	return g.Wait()
 }
@@ -150,4 +163,37 @@ func (s *Scheduler) redispatch(ctx context.Context) (bool, error) {
 func (s *Scheduler) stopParked(ctx context.Context) (bool, error) {
 	n, err := s.recovery.StopParked(ctx, s.clock.Now().Add(-s.cfg.MaxRunAge), recoveryBatch)
 	return n == recoveryBatch, err
+}
+
+func (s *Scheduler) expireApprovals(ctx context.Context) (bool, error) {
+	n, err := s.recovery.ExpireApprovals(ctx, recoveryBatch)
+	return n == recoveryBatch, err
+}
+
+// Reconcile asks providers about actions whose run failed before the outcome was known. It never sends a
+// request again. An action that the provider does not know stays unresolved, because its request could
+// still be on its way: a person has to close it.
+func (s *Scheduler) Reconcile(ctx context.Context) (bool, error) {
+	calls, err := s.recovery.Unresolved(ctx, s.clock.Now().Add(-reconcileEvery), reconcileBatch)
+	if err != nil {
+		return false, err
+	}
+	for _, c := range calls {
+		log := s.log.With().Str("tenant_id", c.TenantID).Stringer("execution_id", c.ExecutionID).Stringer("tool_call_id", c.ID).Logger()
+		ref, err := s.finder.Find(ctx, c.Tool, c.TenantID, c.ID)
+		if err != nil || ref == "" {
+			log.Error().Err(err).Msg("the outcome of an action is still unknown")
+			continue
+		}
+		if err = s.recovery.Resolve(ctx, c, ref); err != nil {
+			return false, err
+		}
+		log.Warn().Msg("an action of a failed run was carried out")
+	}
+	open, err := s.recovery.CountUnresolved(ctx)
+	if err != nil {
+		return false, err
+	}
+	s.metrics.UnresolvedActions.Set(float64(open))
+	return len(calls) == reconcileBatch, nil
 }

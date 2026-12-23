@@ -4,8 +4,8 @@
 |---|---|
 | 1 Foundation | Done, 2026-12-29 |
 | 2 Durable runner | Done, 2026-12-29 |
-| 3 Agent loop | Built, 2026-12-29. Two checks are open, see below |
-| 4 Side effects and approval | Not started |
+| 3 Agent loop | Done, 2026-12-29 |
+| 4 Side effects and approval | Done, 2026-12-29 |
 | 5 Operations | Not started |
 | 6 Proof | Not started |
 
@@ -13,10 +13,11 @@
 
 | Rule | Tests | State |
 |---|---|---|
-| R1, R5 | | Not started |
+| R1 | `TestR1_OneRefundAfterACrashAtEveryPoint`, `..._UnknownOutcomeIsCheckedBeforeEveryRetry`, `..._UnresolvedRefundFailsTheRunAndIsReconciled` | Passing |
 | R2 | `TestR2_OnlyListedTransitionsAreAllowed`, `TestR2_DatabaseAllowsTheSameTransitionsAsGo`, `TestR2_CommitRejectsAnIllegalTransition`, `TestR2_ModelRepliesCannotSetTheState` | Passing |
 | R3 | `TestR3_ExpiredLeaseCannotWrite`, `TestR3_PausedWorkerWakesUpAndIsRejected` | Passing |
-| R4 | `TestR4_ReadOnlyToolsNeedValidAuthorizedArguments` | Schema and authorization, for read-only tools. No tool with side effects exists yet |
+| R4 | `TestR4_ReadOnlyToolsNeedValidAuthorizedArguments`, `..._SideEffectsNeedADispatchedRecord`, `..._BadRefundProposalsReachNoProvider`, `..._InjectedRefundIsBlockedByThePolicy`, `..._ConcurrentRunsShareOneRefundLimit` | Passing |
+| R5 | `TestR5_*` in `internal/agent`, `internal/repository` and `internal/router` | Passing |
 | R6 | `TestR6_ActiveTimeLimitStopsTheRun`, `..._StepLimitStopsAModelThatNeverFinishes`, `..._TokenAndCostLimitsHoldBeforeEachCall`, `..._ReportedOveruseStopsTheRun`, `..._LostCallsCountWithTheirReservation` | Passing |
 | R7 | `TestR7_ForgedMessageCannotClaimAnotherTenantsRun`, `TestR7_OtherTenantsRunsLookNonexistent`, `TestR7_RowLevelSecurityWithoutTenantFilter` | Passing for the routes that exist |
 | R8 | `TestR8_SameKeyAndBodyReturnsSameRun`, `..._SameKeyDifferentBodyConflicts`, `..._ConcurrentIdenticalRequestsCreateOneRun`, `..._ExpiredKeyStartsANewRun` | Passing |
@@ -73,9 +74,24 @@ Plan, gather and act; read-only tools with schema and authorization checks; the 
 - Its default is off: it needs `AGENTPLATFORM_LLM__PROVIDER=anthropic` and `ANTHROPIC_API_KEY`.
 - If the provider reports more usage than it was allowed, the record shows the real number and the run stops before the next call.
 
-**Open checks.** Format, vet, golangci-lint, govulncheck and all unit and integration tests passed. Not done yet:
-
-- Race detector: no result. One attempt failed because the Go build cache was cleared during the build, the next was stopped because the laptop ran out of memory.
-- Manual run of the Compose stack with two workers and the fake services.
+Checks run: format, vet, golangci-lint, build, unit and integration tests, race detector, govulncheck. The race detector and the Compose run were done together with milestone 4, on its code.
 
 Known problem: `ExpireLease` in the tests set the expiry to exactly "now", and a test failed when the clock of the Docker VM stepped back (measured: up to 1.7 s, on a fully loaded laptop). The helper now sets it one minute back. Section 5 of the design explains why such a step is safe.
+
+## Milestone 4
+
+Refund and message tools, refund policy in Go, approvals with an API, lookup before every request to a provider, expiry of approvals, and background checks of actions whose outcome is unknown.
+
+Checks run on the final code: format, vet, golangci-lint, build, unit and integration tests with the race detector (15 packages), govulncheck.
+
+Manual run of the Compose stack with two workers and the fake services: a refund of Rs 700 waited for approval; the customer could not decide on it (403); a support lead approved it; a second decision was refused (409); one refund was made. A second run for the same order was approved as well, and the policy denied it. The existing database was migrated from version 1 to 4 without problems.
+
+To check the tests themselves, 16 guards of refunds and approvals were removed one at a time in a copy of the code. At first nothing failed when the agent's comparison of the approved arguments was missing, because the database makes the same check. Each layer now has its own test, and a test fails for all 16.
+
+The tests found one bug: an approval was marked as used even when the policy then denied the refund.
+
+Choices that go beyond the design:
+
+- One delay or missing item is compensated once: earlier refunds for the same reason lower the limit. Otherwise two runs could each refund 50%.
+- The proposal, the policy check and the call to the provider are separate steps, so there is one place where refunds are decided.
+- The scheduler never declares a missing refund as failed, because its request could still arrive. A person closes such cases.

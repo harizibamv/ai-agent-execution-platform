@@ -10,6 +10,8 @@ import (
 	"github.com/go-playground/validator/v10"
 	"github.com/knadh/koanf/providers/env/v2"
 	"github.com/knadh/koanf/v2"
+
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/policy"
 )
 
 // EnvPrefix starts every setting. "__" separates levels: AGENTPLATFORM_DATABASE__HOST is database.host.
@@ -29,6 +31,8 @@ type Config struct {
 	LLM           LLMConfig           `koanf:"llm"`
 	Services      ServicesConfig      `koanf:"services"`
 	Fakes         FakesConfig         `koanf:"fakes"`
+	Refunds       policy.RefundRules  `koanf:"refunds"`
+	Approvals     ApprovalConfig      `koanf:"approvals"`
 	Observability ObservabilityConfig `koanf:"observability"`
 }
 
@@ -116,6 +120,10 @@ type ServicesConfig struct {
 	Timeout time.Duration `koanf:"timeout" validate:"min=10ms"`
 }
 
+type ApprovalConfig struct {
+	TTL time.Duration `koanf:"ttl" validate:"min=1m"`
+}
+
 type FakesConfig struct {
 	Port        int           `koanf:"port" validate:"min=1,max=65535"`
 	Latency     time.Duration `koanf:"latency" validate:"min=0"`
@@ -144,6 +152,8 @@ func defaults() *Config {
 		LLM:           LLMConfig{Provider: "fake", Model: "claude-opus-5-6", Timeout: time.Minute, FakeLatency: 500 * time.Millisecond},
 		Services:      ServicesConfig{URL: "http://localhost:18020", Timeout: 3 * time.Second},
 		Fakes:         FakesConfig{Port: 18020, Latency: 30 * time.Millisecond, Seed: 1},
+		Refunds:       policy.Default(),
+		Approvals:     ApprovalConfig{TTL: 24 * time.Hour},
 		Observability: defaultObservability(),
 	}
 }
@@ -192,6 +202,9 @@ func (c *Config) validate() error {
 	}
 	if c.Worker.RenewInterval*2 > c.Worker.LeaseTTL {
 		return errors.New("worker.renew_interval must be at most half of worker.lease_ttl")
+	}
+	if c.Approvals.TTL >= c.Scheduler.MaxRunAge {
+		return errors.New("approvals.ttl must be shorter than scheduler.max_run_age")
 	}
 	if c.IsProduction() && c.Auth.Provider == "local" {
 		return errors.New("auth.provider=local is not allowed in production")

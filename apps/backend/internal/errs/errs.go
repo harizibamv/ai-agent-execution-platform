@@ -10,6 +10,10 @@ const (
 	CodeIdempotencyConflict = "IDEMPOTENCY_CONFLICT"
 	CodeRateLimited         = "RATE_LIMITED"
 	CodeInvalidState        = "INVALID_STATE"
+	CodeSelfApproval        = "SELF_APPROVAL_FORBIDDEN"
+	CodeApprovalExpired     = "APPROVAL_EXPIRED"
+	CodeApprovalDecided     = "APPROVAL_ALREADY_DECIDED"
+	CodeApprovalMismatch    = "APPROVAL_ARGS_MISMATCH"
 )
 
 type FieldError struct {

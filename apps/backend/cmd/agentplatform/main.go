@@ -40,7 +40,7 @@ const usage = `usage: agentplatform <mode>
   api        serve the HTTP API
   worker     run agents
   scheduler  relay the outbox and apply retention rules
-  fakes      serve invented orders, deliveries and policies (development only)
+  fakes      serve invented orders, deliveries, policies, refunds and messages (development only)
   migrate    apply database migrations and exit (-seed-dev tenant1,tenant2 also creates tenants)
   token      print a development token (-tenant, -user, -role, -ttl)`
 
@@ -117,7 +117,7 @@ func serve(ctx context.Context, cfg *config.Config, mode string) (err error) {
 		components = append(components, service.NewScheduler(cfg.Scheduler,
 			repository.NewOutboxRepository(srv.DB), repository.NewMaintenanceRepository(srv.DB),
 			repository.NewRecoveryRepository(srv.DB, clock.System{}, idgen.V7{}),
-			job.NewPublisher(srv.Redis), clock.System{}, srv.Metrics, &log).Run)
+			job.NewPublisher(srv.Redis), newRegistry(cfg), clock.System{}, srv.Metrics, &log).Run)
 	}
 	log.Info().Msg("started")
 	err = server.Run(ctx, cfg.Server.ShutdownTimeout+5*time.Second, components...)
@@ -125,13 +125,19 @@ func serve(ctx context.Context, cfg *config.Config, mode string) (err error) {
 	return err
 }
 
+func newRegistry(cfg *config.Config) *tools.Registry {
+	return tools.NewRegistry(tools.HTTPServices(external.NewClient(cfg.Services.URL, cfg.Services.Timeout)), cfg.Refunds)
+}
+
 func newWorker(cfg *config.Config, srv *server.Server, log *zerolog.Logger) (server.Component, error) {
 	var provider llm.Provider = llm.Fake{Latency: cfg.LLM.FakeLatency}
 	if cfg.LLM.Provider == "anthropic" {
 		provider = llm.NewAnthropic(cfg.LLM.APIKey, cfg.LLM.Model, cfg.LLM.Timeout)
 	}
-	services := external.NewClient(cfg.Services.URL, cfg.Services.Timeout)
-	a, err := agent.New(llm.Retrying{Provider: provider}, tools.NewRegistry(tools.Services{Orders: services, Deliveries: services, Policies: services}))
+	a, err := agent.New(agent.Deps{
+		Provider: llm.Retrying{Provider: provider}, Registry: newRegistry(cfg), Actions: repository.NewActionRepository(srv.DB),
+		Clock: clock.System{}, IDs: idgen.V7{}, ApprovalTTL: cfg.Approvals.TTL,
+	})
 	if err != nil {
 		return nil, err
 	}

@@ -57,7 +57,7 @@ func (r *ControlRepository) Cancel(ctx context.Context, tenantID, userID string,
 			return nil
 		case e.State.Terminal():
 			return ErrInvalidTransition
-		case e.State.Held():
+		case e.State.Held() || e.OpenOperation != nil: // a refund in flight is settled first
 			_, err := tx.Exec(ctx, `UPDATE executions SET cancel_requested = true WHERE tenant_id = $1 AND id = $2`, tenantID, id)
 			return err
 		}
@@ -114,21 +114,26 @@ type parkedRun struct {
 	LastEventSeq int64
 }
 
-// queueMove adds the statements that move a locked run which no worker holds.
-func queueMove(batch *pgx.Batch, e parkedRun, to model.State, errorCode string, outboxID uuid.UUID, now time.Time) error {
+// queueMove adds the statements that move a locked run which no worker holds. The events in first are
+// stored before the event of the new state.
+func queueMove(batch *pgx.Batch, e parkedRun, to model.State, errorCode string, outboxID uuid.UUID, now time.Time, first ...model.NewEvent) error {
 	if !model.CanTransition(e.State, to) {
 		return fmt.Errorf("%w: %s to %s", ErrInvalidTransition, e.State, to)
 	}
+	events := append(first, stateEvent(to, errorCode)) //nolint:gocritic // first is not used again
 	batch.Queue(`
 		UPDATE executions SET state = $3, version = version + 1, updated_at = $4, last_event_seq = $5, error_code = $6,
 			finished_at = CASE WHEN $7 THEN $4::timestamptz END,
 			queued_at = CASE WHEN $3 = 'QUEUED' THEN $4::timestamptz ELSE queued_at END,
 			redispatch_at = CASE WHEN $3 = 'QUEUED' THEN $8::timestamptz ELSE redispatch_at END, redispatches = 0
 		WHERE tenant_id = $1 AND id = $2`,
-		e.TenantID, e.ID, string(to), now, e.LastEventSeq+1, errorCode, to.Terminal(), now.Add(redispatchAfter))
-	event := []model.NewEvent{stateEvent(to, errorCode)}
-	if err := queueEvents(batch, &model.Execution{ID: e.ID, TenantID: e.TenantID}, event, e.LastEventSeq+1, now); err != nil {
+		e.TenantID, e.ID, string(to), now, e.LastEventSeq+int64(len(events)), errorCode, to.Terminal(), now.Add(redispatchAfter))
+	if err := queueEvents(batch, &model.Execution{ID: e.ID, TenantID: e.TenantID}, events, e.LastEventSeq+1, now); err != nil {
 		return err
+	}
+	if e.State == model.StateWaitingForApproval && to.Terminal() {
+		// Nobody can approve an action of a run that has ended.
+		batch.Queue(`UPDATE approvals SET state = 'EXPIRED' WHERE execution_id = $1 AND state = 'REQUESTED'`, e.ID)
 	}
 	if to == model.StateQueued {
 		return queueDispatch(batch, e.TenantID, e.ID, outboxID, now)

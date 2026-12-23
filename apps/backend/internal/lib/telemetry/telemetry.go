@@ -57,6 +57,7 @@ type Metrics struct {
 	Recoveries        *prometheus.CounterVec
 	FencingRejections prometheus.Counter
 	Redispatched      prometheus.Counter
+	UnresolvedActions prometheus.Gauge
 }
 
 func NewMetrics() *Metrics {
@@ -108,12 +109,15 @@ func NewMetrics() *Metrics {
 		Redispatched: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: ns, Name: "redispatched_total", Help: "Queued runs whose message was sent again.",
 		}),
+		UnresolvedActions: prometheus.NewGauge(prometheus.GaugeOpts{
+			Namespace: ns, Name: "unresolved_actions", Help: "Actions of failed runs whose outcome is unknown. Money may have moved.",
+		}),
 	}
 	m.Registry.MustRegister(
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 		m.HTTPDuration, m.RateLimited, m.RateLimitFallback,
 		m.OutboxPublished, m.OutboxErrors, m.OutboxOldestAge, m.SchedulerLastRun,
-		m.QueueDelay, m.StepDuration, m.RunsFinished, m.RunsHeld, m.Recoveries, m.FencingRejections, m.Redispatched,
+		m.QueueDelay, m.StepDuration, m.RunsFinished, m.RunsHeld, m.Recoveries, m.FencingRejections, m.Redispatched, m.UnresolvedActions,
 	)
 	return m
 }

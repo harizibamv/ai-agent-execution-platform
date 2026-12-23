@@ -27,14 +27,16 @@ const idempotencyKeyLifetime = 7 * 24 * time.Hour
 type ExecutionService struct {
 	executions *repository.ExecutionRepository
 	control    *repository.ControlRepository
+	actions    *repository.ActionRepository
 	clock      clock.Clock
 	ids        idgen.Generator
 }
 
 func NewExecutionService(
-	executions *repository.ExecutionRepository, control *repository.ControlRepository, clk clock.Clock, ids idgen.Generator,
+	executions *repository.ExecutionRepository, control *repository.ControlRepository, actions *repository.ActionRepository,
+	clk clock.Clock, ids idgen.Generator,
 ) *ExecutionService {
-	return &ExecutionService{executions: executions, control: control, clock: clk, ids: ids}
+	return &ExecutionService{executions: executions, control: control, actions: actions, clock: clk, ids: ids}
 }
 
 // LimitOverrides holds the limits a client asked for. Nil means the default.
@@ -127,8 +129,14 @@ func visibleUser(who auth.Identity) string {
 	return who.UserID
 }
 
-func (s *ExecutionService) Get(ctx context.Context, who auth.Identity, id uuid.UUID) (*model.Execution, error) {
-	return s.executions.Get(ctx, who.TenantID, visibleUser(who), id)
+// Get returns the run and its actions.
+func (s *ExecutionService) Get(ctx context.Context, who auth.Identity, id uuid.UUID) (*model.Execution, []*model.ToolCall, error) {
+	run, err := s.executions.Get(ctx, who.TenantID, visibleUser(who), id)
+	if err != nil {
+		return nil, nil, err
+	}
+	actions, err := s.actions.List(ctx, who.TenantID, id)
+	return run, actions, err
 }
 
 // List returns one page and the cursor of the next page, or uuid.Nil on the last page.

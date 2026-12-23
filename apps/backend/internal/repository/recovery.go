@@ -157,6 +157,7 @@ func (r *RecoveryRepository) StopParked(ctx context.Context, createdBefore time.
 		rows, err := tx.Query(ctx, `
 			SELECT id, tenant_id, state, last_event_seq, cancel_requested FROM executions
 			WHERE state IN ('QUEUED', 'PAUSED', 'WAITING_FOR_APPROVAL') AND (created_at < $1 OR cancel_requested)
+				AND open_operation IS NULL
 			LIMIT $2 FOR UPDATE SKIP LOCKED`, createdBefore, limit)
 		if err != nil {
 			return fmt.Errorf("find parked runs: %w", err)

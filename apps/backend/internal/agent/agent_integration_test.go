@@ -26,7 +26,6 @@ import (
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/repository"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/runner"
 	apptest "github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/testing"
-	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/tools"
 )
 
 // scripted answers like the fake model, except where reply returns something.
@@ -50,19 +49,23 @@ type harness struct {
 	t      *testing.T
 	db     *apptest.DB
 	client *external.Client
+
+	services *fakes.Services
 }
 
 func newHarness(t *testing.T, opts fakes.Options) *harness {
 	services := fakes.New(opts)
-	services.AddOrder(apptest.TenantA, "ord_1", "alice", 90, "")
+	services.AddOrder(apptest.TenantA, "ord_1", "alice", 20, "") // too little for a refund
 	server := httptest.NewServer(services.Handler())
 	t.Cleanup(server.Close)
-	return &harness{t: t, db: apptest.NewDB(t), client: external.NewClient(server.URL, time.Second)}
+	return &harness{t: t, db: apptest.NewDB(t), client: external.NewClient(server.URL, time.Second), services: services}
 }
 
 func (h *harness) run(p llm.Provider, e *model.Execution, change ...func(*runner.Config)) *model.Execution {
 	h.t.Helper()
-	a, err := agent.New(p, tools.NewRegistry(tools.Services{Orders: h.client, Deliveries: h.client, Policies: h.client}))
+	a, err := agent.New(agent.Deps{
+		Provider: p, Registry: h.registry(), Actions: repository.NewActionRepository(h.db.App), Clock: clock.System{}, IDs: idgen.V7{}, ApprovalTTL: 24 * time.Hour,
+	})
 	require.NoError(h.t, err)
 	cfg := runner.Config{Owner: uuid.NewString(), LeaseTTL: 15 * time.Second, RenewEvery: 5 * time.Second, RetryDelay: time.Millisecond}
 	for _, c := range change {
@@ -87,7 +90,7 @@ func TestLateOrderIsAnswered(t *testing.T) {
 	h := newHarness(t, fakes.Options{})
 	got := h.run(llm.Fake{}, apptest.Submit(t, h.db))
 	require.Equal(t, model.StateCompleted, got.State, got.ErrorCode)
-	assert.Contains(t, string(got.Result), "90 minutes late")
+	assert.Contains(t, string(got.Result), "20 minutes late")
 	assert.Equal(t, []string{
 		"execution.queued", "execution.started", "plan.created", "step.completed",
 		"tool.succeeded", "tool.succeeded", "step.completed", // order and policy, together

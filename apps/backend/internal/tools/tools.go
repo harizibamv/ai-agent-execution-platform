@@ -17,6 +17,7 @@ import (
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/external"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/auth"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/llm"
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/policy"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/validation"
 )
 
@@ -40,6 +41,7 @@ const (
 	CodeNotFound    = "NOT_FOUND"
 	CodeUnavailable = "UNAVAILABLE"
 	CodeInternal    = "INTERNAL"
+	CodeRejected    = "REJECTED_BY_PROVIDER"
 )
 
 // Error is a structured answer for the model. Message must not contain internal details.
@@ -62,7 +64,7 @@ type AuthorizedCall struct {
 func (c AuthorizedCall) Name() string { return c.tool.Name }
 
 // ReadOnly means that the call changes nothing outside this platform.
-func (c AuthorizedCall) ReadOnly() bool { return !c.tool.sideEffect }
+func (c AuthorizedCall) ReadOnly() bool { return c.tool.effect == nil }
 
 // Args returns the arguments in canonical form.
 func (c AuthorizedCall) Args() json.RawMessage { return c.raw }
@@ -70,12 +72,12 @@ func (c AuthorizedCall) Args() json.RawMessage { return c.raw }
 type tool struct {
 	llm.Tool
 	roles []auth.Role
-	// sideEffect tools are never run by Read.
-	sideEffect bool
-	parse      func(json.RawMessage) (any, error)
+	parse func(json.RawMessage) (any, error)
 	// allow checks the arguments against the caller. nil means that the role is enough.
 	allow func(Caller, any) *Error
 	run   func(context.Context, Caller, any) (any, error)
+	// effect is set for tools with side effects, instead of run.
+	effect *effect
 }
 
 const (
@@ -87,12 +89,21 @@ const (
 type Registry struct {
 	tools map[string]*tool
 	wait  func(context.Context, time.Duration) error
+	rules policy.RefundRules
+	s     Services
 }
 
 type Services struct {
 	Orders     external.OrderService
 	Deliveries external.DeliveryService
 	Policies   external.PolicyService
+	Refunds    external.RefundService
+	Messages   external.MessageService
+}
+
+// HTTPServices uses one client for every service.
+func HTTPServices(c *external.Client) Services {
+	return Services{Orders: c, Deliveries: c, Policies: c, Refunds: c, Messages: c}
 }
 
 type orderArgs struct {
@@ -129,8 +140,8 @@ func define[A any](t llm.Tool, allow func(Caller, *A) *Error, run func(context.C
 	return def
 }
 
-func NewRegistry(s Services) *Registry {
-	r := &Registry{tools: make(map[string]*tool), wait: sleep}
+func NewRegistry(s Services, rules policy.RefundRules) *Registry {
+	r := &Registry{tools: make(map[string]*tool), wait: sleep, rules: rules, s: s}
 	ownOrder := func(c Caller, a *orderArgs) *Error {
 		if a.OrderID != c.OrderID {
 			return &Error{CodeForbidden, "This run may only read the order that it is about"}
@@ -166,20 +177,31 @@ func NewRegistry(s Services) *Registry {
 		}, nil, func(ctx context.Context, c Caller, a *policyArgs) (any, error) {
 			return s.Policies.Policy(ctx, c.TenantID, a.Topic)
 		}),
+		r.issueRefund(),
+		r.sendMessage(),
 	} {
 		r.tools[t.Name] = t
 	}
 	return r
 }
 
-// readOrder leaves out who the customer is, and hides orders of other customers.
-func readOrder(ctx context.Context, orders external.OrderService, c Caller, id string) (any, error) {
+// visibleOrder hides orders of other customers.
+func visibleOrder(ctx context.Context, orders external.OrderService, c Caller, id string) (*external.Order, error) {
 	o, err := orders.Order(ctx, c.TenantID, id)
 	if err != nil {
 		return nil, err
 	}
 	if c.Role == auth.RoleCustomer && o.CustomerID != c.UserID {
 		return nil, external.ErrNotFound
+	}
+	return o, nil
+}
+
+// readOrder leaves out who the customer is.
+func readOrder(ctx context.Context, orders external.OrderService, c Caller, id string) (any, error) {
+	o, err := visibleOrder(ctx, orders, c, id)
+	if err != nil {
+		return nil, err
 	}
 	return map[string]any{
 		"id": o.ID, "restaurant": o.Restaurant, "status": o.Status, "items": o.Items,
@@ -226,20 +248,30 @@ func (r *Registry) Authorize(c Caller, p Proposal) (AuthorizedCall, *Error) {
 
 // Read runs a read-only call and retries it while the service is unavailable.
 func (r *Registry) Read(ctx context.Context, c AuthorizedCall) (json.RawMessage, *Error) {
-	if c.tool == nil || c.tool.sideEffect {
+	if c.tool == nil || c.tool.effect != nil {
 		return nil, &Error{CodeInternal, "The call was not authorized"}
 	}
+	var v any
+	err := r.retry(ctx, func() (err error) {
+		v, err = c.tool.run(ctx, c.caller, c.args)
+		return err
+	})
+	if err != nil {
+		return nil, normalise(err)
+	}
+	return encode(v)
+}
+
+// retry repeats fn while a service is unavailable. fn must be safe to repeat.
+func (r *Registry) retry(ctx context.Context, fn func() error) error {
 	for attempt := 1; ; attempt++ {
-		v, err := c.tool.run(ctx, c.caller, c.args)
-		if err == nil {
-			return encode(v)
-		}
-		if !errors.Is(err, external.ErrUnavailable) || attempt == maxAttempts {
-			return nil, normalise(err)
+		err := fn()
+		if err == nil || !errors.Is(err, external.ErrUnavailable) || attempt == maxAttempts {
+			return err
 		}
 		backoff := firstBackoff << (attempt - 1)
 		if r.wait(ctx, backoff/2+rand.N(backoff)) != nil { //nolint:gosec // jitter needs no cryptographic randomness
-			return nil, normalise(err)
+			return err
 		}
 	}
 }

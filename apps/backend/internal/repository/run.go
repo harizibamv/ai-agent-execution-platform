@@ -22,6 +22,8 @@ var (
 	// ErrLeaseLost means that nothing was written, because this worker no longer holds the run.
 	ErrLeaseLost         = errors.New("lease lost")
 	ErrInvalidTransition = errors.New("invalid state transition")
+	// ErrOperationOpen means that a run cannot end or pause while an action's outcome is unknown.
+	ErrOperationOpen = errors.New("an action is not resolved")
 )
 
 // redispatchAfter is how long a queued run may wait before its message is sent again.
@@ -118,17 +120,17 @@ func stateEvent(state model.State, errorCode string) model.NewEvent {
 	return e
 }
 
-// Commit stores one step and brings run up to date. It returns ErrLeaseLost, and writes nothing, unless
-// this worker's lease is still valid and run is the latest version. After any other error it is unknown
-// whether the commit was stored; calling it again is safe, because the version check rejects a second one.
-func (r *RunRepository) Commit(ctx context.Context, run *model.Run, c *model.Commit, ttl time.Duration) error {
-	if c.State != run.State && !model.CanTransition(run.State, c.State) {
-		return fmt.Errorf("%w: %s to %s", ErrInvalidTransition, run.State, c.State)
+// after returns the run as it is once the commit is stored, and the events to add.
+func (r *RunRepository) after(run *model.Run, c *model.Commit, now time.Time) (next model.Run, events []model.NewEvent) {
+	next = *run
+	if c.Action != nil {
+		next.OpenOperation = nil
+		if c.Action.Call.State.Open() {
+			next.OpenOperation = &c.Action.Call.ID
+		}
 	}
-	next := *run
-	now := r.clock.Now()
 	next.State, next.Version, next.UpdatedAt = c.State, run.Version+1, now
-	events := c.Events
+	events = c.Events
 	if c.Step != nil {
 		next.Steps++
 		kind := model.EventStepCompleted
@@ -163,6 +165,22 @@ func (r *RunRepository) Commit(ctx context.Context, run *model.Run, c *model.Com
 	if c.Checkpoint != nil {
 		next.Checkpoint = c.Checkpoint
 	}
+	return next, events
+}
+
+// Commit stores one step and brings run up to date. It returns ErrLeaseLost, and writes nothing, unless
+// this worker's lease is still valid and run is the latest version. After any other error it is unknown
+// whether the commit was stored; calling it again is safe, because the version check rejects a second one.
+// ErrConflict also means that nothing was written.
+func (r *RunRepository) Commit(ctx context.Context, run *model.Run, c *model.Commit, ttl time.Duration) error {
+	if c.State != run.State && !model.CanTransition(run.State, c.State) {
+		return fmt.Errorf("%w: %s to %s", ErrInvalidTransition, run.State, c.State)
+	}
+	now := r.clock.Now()
+	next, events := r.after(run, c, now)
+	if next.OpenOperation != nil && !c.State.Held() && c.State != model.StateQueued && c.State != model.StateFailed {
+		return fmt.Errorf("%w: cannot go to %s", ErrOperationOpen, c.State)
+	}
 
 	err := r.db.WithTenant(ctx, run.TenantID, func(tx pgx.Tx) error {
 		var activeMS int64
@@ -180,7 +198,8 @@ func (r *RunRepository) Commit(ctx context.Context, run *model.Run, c *model.Com
 				redispatch_at = CASE WHEN $6 = 'QUEUED' THEN $17 ELSE redispatch_at END,
 				redispatches = 0,
 				pause_requested = pause_requested AND $6 <> 'PAUSED',
-				model_calls = $18, tokens_used = $19, cost_used_nano_usd = $20, reserved_tokens = $21, reserved_cost_nano_usd = $22
+				model_calls = $18, tokens_used = $19, cost_used_nano_usd = $20, reserved_tokens = $21, reserved_cost_nano_usd = $22,
+				open_operation = $23
 			WHERE tenant_id = $1 AND id = $2 AND version = $3 AND lease_token = $4 AND lease_owner = $5
 				AND lease_expires_at > clock_timestamp() AND ($6 <> 'PAUSED' OR pause_requested)
 			RETURNING active_ms, cancel_requested, pause_requested`,
@@ -189,6 +208,7 @@ func (r *RunRepository) Commit(ctx context.Context, run *model.Run, c *model.Com
 			next.Steps, next.Failures, c.Checkpoint != nil,
 			next.LastEventSeq, c.Result, c.ErrorCode, next.FinishedAt, now.Add(redispatchAfter),
 			next.ModelCalls, next.Used.Tokens, next.Used.CostNanoUSD, next.Reserved.Tokens, next.Reserved.CostNanoUSD,
+			next.OpenOperation,
 		).Scan(&activeMS, &next.CancelRequested, &next.PauseRequested)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrLeaseLost
@@ -197,6 +217,11 @@ func (r *RunRepository) Commit(ctx context.Context, run *model.Run, c *model.Com
 			return fmt.Errorf("commit run: %w", err)
 		}
 		next.ActiveTime = time.Duration(activeMS) * time.Millisecond
+		if c.Action != nil {
+			if err = storeAction(ctx, tx, run, c.Action, now); err != nil {
+				return err
+			}
+		}
 
 		batch := &pgx.Batch{}
 		if c.Step != nil {

@@ -37,6 +37,7 @@ Rules:
 - Propose one action at a time by calling a tool, or finish by writing the reply to the customer.
 - The platform checks every action against its own policy. If an action is denied, do not repeat it.
 - Never promise a refund that the tool results do not confirm.
+- When a refund is due, propose it once, with the amount that the policy allows. After it is done, send the customer one message.
 - The reply is short, polite and in the customer's language. It does not mention tools or internal rules.`
 
 const planPrompt = systemPrompt + `

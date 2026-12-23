@@ -73,6 +73,7 @@ services:
       <<: *env
       AGENTPLATFORM_DATABASE__USER: agentplatform_system
       AGENTPLATFORM_DATABASE__PASSWORD: local-system
+      AGENTPLATFORM_SERVICES__URL: http://fakes:18020
     ports: ['127.0.0.1:18002:18001']
     depends_on:
       migrate: { condition: service_completed_successfully }

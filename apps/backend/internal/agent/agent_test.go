@@ -8,14 +8,18 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/external"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/fakes"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/auth"
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/clock"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/llm"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/model"
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/policy"
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/repository"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/tools"
 )
 
@@ -32,7 +36,7 @@ func registry(t *testing.T) (r *tools.Registry, requests *int) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { *requests++; handler.ServeHTTP(w, r) }))
 	t.Cleanup(server.Close)
 	client := external.NewClient(server.URL, time.Second)
-	return tools.NewRegistry(tools.Services{Orders: client, Deliveries: client, Policies: client}), requests
+	return tools.NewRegistry(tools.HTTPServices(client), policy.Default()), requests
 }
 
 func planStep(id, tool, args string, deps ...string) string {
@@ -110,6 +114,13 @@ func TestR4_ReadOnlyToolsNeedValidAuthorizedArguments(t *testing.T) {
 		{"another order's delivery", "get_delivery_timeline", `{"order_id":"ord_2"}`, tools.CodeForbidden, customer},
 		{"role: order", "get_order", `{"order_id":"ord_1"}`, tools.CodeForbidden, operator},
 		{"role: delivery", "get_delivery_timeline", `{"order_id":"ord_1"}`, tools.CodeForbidden, operator},
+		{"refund: another order", "issue_refund", `{"order_id":"ord_2","reason":"late_delivery","amount_paise":1}`, tools.CodeForbidden, customer},
+		{"refund: role", "issue_refund", `{"order_id":"ord_1","reason":"late_delivery","amount_paise":1}`, tools.CodeForbidden, operator},
+		{"refund: unknown reason", "issue_refund", `{"order_id":"ord_1","reason":"goodwill","amount_paise":1}`, tools.CodeInvalidArgs, customer},
+		{"refund: nothing", "issue_refund", `{"order_id":"ord_1","reason":"late_delivery","amount_paise":0}`, tools.CodeInvalidArgs, customer},
+		{"message: too long", "send_message", `{"text":"` + strings.Repeat("x", 1001) + `"}`, tools.CodeInvalidArgs, customer},
+		{"message: chosen recipient", "send_message", `{"text":"hi","customer_id":"bob"}`, tools.CodeInvalidArgs, customer},
+		{"message: role", "send_message", `{"text":"hi"}`, tools.CodeForbidden, operator},
 		{"role: policy", "search_policy", `{"topic":"late_delivery"}`, tools.CodeForbidden, operator},
 	}
 	for _, tc := range cases {
@@ -123,6 +134,50 @@ func TestR4_ReadOnlyToolsNeedValidAuthorizedArguments(t *testing.T) {
 	}
 	assert.Zero(t, *requests, "no service was called")
 	assert.Empty(t, r.For(auth.RoleOperator))
+}
+
+func TestR4_SideEffectsNeedADispatchedRecord(t *testing.T) {
+	r, requests := registry(t)
+	call, denied := r.Authorize(customer, tools.Proposal{Tool: "issue_refund", Args: json.RawMessage(`{"order_id":"ord_1","reason":"late_delivery","amount_paise":100}`)})
+	require.Nil(t, denied)
+	_, readErr := r.Read(t.Context(), call)
+	assert.NotNil(t, readErr, "it is not a read")
+	record := call.Describe(uuid.New())
+	for _, state := range []model.ToolCallState{"", model.CallProposed, model.CallDenied, model.CallSucceeded, model.CallFailed} {
+		record.State = state
+		_, err := r.Settle(t.Context(), call, &record)
+		require.Error(t, err, state)
+	}
+	record.State, record.ArgsHash = model.CallDispatched, model.HashArgs("issue_refund", []byte(`{}`))
+	_, err := r.Settle(t.Context(), call, &record)
+	require.Error(t, err, "other arguments were dispatched")
+	_, err = r.Settle(t.Context(), call, nil)
+	require.Error(t, err)
+	assert.Zero(t, *requests)
+}
+
+// The database repeats this check when the approval is used, see the repository tests.
+func TestR5_AgentComparesTheApprovedArguments(t *testing.T) {
+	r, requests := registry(t)
+	proposal := tools.Proposal{Tool: "issue_refund", Args: json.RawMessage(`{"order_id":"ord_1","reason":"late_delivery","amount_paise":70000}`)}
+	call, denied := r.Authorize(customer, proposal)
+	require.Nil(t, denied)
+	a, err := New(Deps{Provider: llm.Fake{}, Registry: r, Clock: clock.System{}})
+	require.NoError(t, err)
+	m := &Memory{Pending: &Pending{Proposal: proposal, ID: uuid.New()}}
+	approval := &model.Approval{ID: uuid.New(), State: model.ApprovalApproved, ExpiresAt: time.Now().Add(time.Hour)}
+
+	approval.ArgsHash = model.HashArgs("issue_refund", []byte(`{"order_id":"ord_1","reason":"late_delivery","amount_paise":60000}`))
+	_, err = a.dispatch(t.Context(), m, call, &repository.Known{Approval: approval})
+	require.ErrorContains(t, err, "not the one that was approved")
+	assert.Zero(t, *requests)
+
+	record := call.Describe(m.Pending.ID)
+	approval.ArgsHash = record.ArgsHash
+	c, err := a.dispatch(t.Context(), m, call, &repository.Known{Approval: approval})
+	require.NoError(t, err)
+	assert.Equal(t, model.CallDispatched, c.Action.Call.State)
+	assert.Equal(t, &approval.ID, c.Action.ApprovalID)
 }
 
 func TestAnotherCustomersOrderLooksMissing(t *testing.T) {

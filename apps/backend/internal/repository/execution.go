@@ -44,14 +44,14 @@ const executionColumns = `id, tenant_id, user_id, user_role, agent, state, versi
 
 // Columns that are only set after submission.
 const progressColumns = `, steps, failures, cancel_requested, pause_requested, result, error_code, finished_at,
-	model_calls, tokens_used, cost_used_nano_usd`
+	model_calls, tokens_used, cost_used_nano_usd, open_operation`
 
 func executionFields(e *model.Execution) []any {
 	return []any{
 		&e.ID, &e.TenantID, &e.UserID, &e.UserRole, &e.Agent, &e.State, &e.Version, &e.Input, &e.Limits,
 		&e.LastEventSeq, &e.Traceparent, &e.CreatedAt, &e.UpdatedAt,
 		&e.Steps, &e.Failures, &e.CancelRequested, &e.PauseRequested, &e.Result, &e.ErrorCode, &e.FinishedAt,
-		&e.ModelCalls, &e.Used.Tokens, &e.Used.CostNanoUSD,
+		&e.ModelCalls, &e.Used.Tokens, &e.Used.CostNanoUSD, &e.OpenOperation,
 	}
 }
 

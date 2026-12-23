@@ -68,8 +68,10 @@ func StartPostgres(ctx context.Context) (address string, stop func(), err error)
 		testcontainers.WithEnv(map[string]string{"POSTGRES_PASSWORD": password}),
 		testcontainers.WithExposedPorts("5432/tcp"),
 		// Durability is off for speed. Tests that restart PostgreSQL start their own server.
-		testcontainers.WithCmd("postgres", "-c", "fsync=off", "-c", "max_connections=300"),
-		limitMemory(512*megabyte),
+		// The data is in memory, so that test runs do not fill the disk of the Docker VM.
+		testcontainers.WithCmd("postgres", "-c", "fsync=off", "-c", "max_connections=300", "-c", "max_wal_size=128MB"),
+		testcontainers.WithTmpfs(map[string]string{"/var/lib/postgresql/data": "size=768m"}),
+		limitMemory(1024*megabyte),
 		testcontainers.WithWaitStrategyAndDeadline(time.Minute,
 			wait.ForLog("database system is ready to accept connections").WithOccurrence(2),
 			wait.ForListeningPort("5432/tcp")),

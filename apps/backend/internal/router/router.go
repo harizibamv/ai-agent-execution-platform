@@ -31,7 +31,9 @@ func base(s *server.Server) *echo.Echo {
 // NewAPI builds the public API.
 func NewAPI(s *server.Server, verifier auth.Verifier, clk clock.Clock, ids idgen.Generator) *echo.Echo {
 	executions := handler.NewExecutionHandler(
-		service.NewExecutionService(repository.NewExecutionRepository(s.DB), repository.NewControlRepository(s.DB, clk, ids), clk, ids))
+		service.NewExecutionService(repository.NewExecutionRepository(s.DB), repository.NewControlRepository(s.DB, clk, ids),
+			repository.NewActionRepository(s.DB), clk, ids))
+	approvals := handler.NewApprovalHandler(service.NewApprovalService(repository.NewApprovalRepository(s.DB, clk, ids)))
 	system := handler.NewSystemHandler(s)
 
 	e := base(s)
@@ -61,6 +63,9 @@ func NewAPI(s *server.Server, verifier auth.Verifier, clk clock.Clock, ids idgen
 	v1.POST("/executions/:id/cancel", handler.Handle(http.StatusAccepted, executions.Cancel))
 	v1.POST("/executions/:id/pause", handler.Handle(http.StatusAccepted, executions.Pause))
 	v1.POST("/executions/:id/resume", handler.Handle(http.StatusAccepted, executions.Resume))
+	v1.GET("/approvals", handler.Handle(http.StatusOK, approvals.List))
+	v1.GET("/approvals/:id", handler.Handle(http.StatusOK, approvals.Get))
+	v1.POST("/approvals/:id/decision", handler.Handle(http.StatusOK, approvals.Decide))
 	return e
 }
 

@@ -9,6 +9,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/clock"
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/idgen"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/model"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/repository"
 )
@@ -79,4 +81,21 @@ func (db *DB) Events(t *testing.T, id uuid.UUID) []string {
 		WHERE seq <> n`, id).Scan(&gaps))
 	require.Zero(t, gaps, "event numbers have gaps or duplicates")
 	return db.Strings(t, "SELECT type FROM execution_events WHERE execution_id = $1 ORDER BY seq", id)
+}
+
+// AskApproval brings a queued run to the point where a refund of Rs 700 waits for a support lead.
+func AskApproval(t *testing.T, db *DB, e *model.Execution) *model.Approval {
+	t.Helper()
+	runs := repository.NewRunRepository(db.App, clock.System{}, idgen.V7{})
+	run, err := runs.Claim(t.Context(), e.TenantID, e.ID, "worker", time.Minute)
+	require.NoError(t, err)
+	args := []byte(`{"order_id":"ord_1","reason":"late_delivery","amount_paise":70000}`)
+	call := model.ToolCall{
+		ID: uuid.Must(uuid.NewV7()), Tool: model.ToolIssueRefund, Args: args, ArgsHash: model.HashArgs(model.ToolIssueRefund, args),
+		State: model.CallProposed, OrderID: "ord_1", Reason: model.ReasonLateDelivery, AmountPaise: 70_000,
+	}
+	ask := &model.Approval{ID: uuid.Must(uuid.NewV7()), Evidence: []byte(`{}`), RequiredRole: "support_lead", ExpiresAt: time.Now().Add(24 * time.Hour)}
+	require.NoError(t, runs.Commit(t.Context(), run, &model.Commit{State: model.StateWaitingForApproval, Action: &model.Action{Call: call, Ask: ask}}, time.Minute))
+	ask.ExecutionID, ask.ToolCallID, ask.ArgsHash = e.ID, call.ID, call.ArgsHash
+	return ask
 }

@@ -1,4 +1,4 @@
-// Package fakes imitates the order, delivery and policy services, with realistic delays and failures.
+// Package fakes imitates the order, delivery, policy, refund and message services, with realistic delays and failures.
 // The data is invented.
 package fakes
 
@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +19,29 @@ type Options struct {
 	Latency     time.Duration
 	FailureRate float64 // share of requests that fail with 503
 	Seed        uint64
+	// Fault chooses what happens to one refund or message request. nil means that all of them succeed.
+	Fault func(path, key string) Fault
+}
+
+// Fault is something that goes wrong with a write.
+type Fault int
+
+const (
+	NoFault   Fault = iota
+	Refuse          // 422, and nothing is done
+	LoseReply       // it is done, but the caller only sees an error
+	Lose            // it never arrives
+	Delay           // it arrives after the caller gave up, together with the next request with this key
+)
+
+// Effect is a refund or message that was really carried out.
+type Effect struct {
+	ID     string
+	Tenant string
+	Key    string
+	Path   string // "/refunds" or "/messages"
+	Refund external.RefundRequest
+	Text   string
 }
 
 type orderKey struct{ tenant, id string }
@@ -34,10 +58,15 @@ type Services struct {
 	mu     sync.Mutex
 	rng    *rand.Rand
 	orders map[orderKey]record
+
+	effects []Effect
+	byKey   map[orderKey]int      // tenant and idempotency key to effect
+	delayed map[orderKey][]Effect // requests that are still on their way
+	log     []string
 }
 
 func New(opts Options) *Services {
-	s := &Services{opts: opts, orders: make(map[orderKey]record), rng: rand.New(rand.NewPCG(opts.Seed, 1))} //nolint:gosec // repeatable on purpose
+	s := &Services{opts: opts, orders: make(map[orderKey]record), byKey: make(map[orderKey]int), delayed: make(map[orderKey][]Effect), rng: rand.New(rand.NewPCG(opts.Seed, 1))} //nolint:gosec // repeatable on purpose
 	for _, o := range []struct {
 		id   string
 		late int
@@ -125,7 +154,114 @@ func (s *Services) Handler() http.Handler {
 		p.Topic = r.PathValue("topic")
 		return found(p, ok)
 	}))
+	for _, path := range []string{"/refunds", "/messages"} {
+		mux.HandleFunc("GET "+path+"/{key}", s.serve(func(r *http.Request) (any, int) {
+			receipt, ok := s.find(r.Header.Get(external.HeaderTenant), path, r.PathValue("key"))
+			return found(receipt, ok)
+		}))
+		mux.HandleFunc("POST "+path, s.serve(func(r *http.Request) (any, int) { return s.write(path, r) }))
+	}
 	return mux
+}
+
+func (s *Services) find(tenant, path, key string) (external.Receipt, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.record("GET", path, key)
+	i, ok := s.byKey[orderKey{tenant, path + key}]
+	if !ok {
+		return external.Receipt{}, false
+	}
+	return external.Receipt{ID: s.effects[i].ID}, true
+}
+
+// maxLog bounds the memory of the request log, which only tests read.
+const maxLog = 10_000
+
+func (s *Services) record(method, path, key string) {
+	if len(s.log) < maxLog {
+		s.log = append(s.log, method+" "+path+" "+key)
+	}
+}
+
+func (s *Services) write(path string, r *http.Request) (any, int) {
+	e := Effect{Tenant: r.Header.Get(external.HeaderTenant), Key: r.Header.Get(external.HeaderKey), Path: path}
+	var body struct {
+		external.RefundRequest
+		CustomerID string `json:"customer_id"`
+		Text       string `json:"text"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || e.Key == "" {
+		return map[string]string{"error": "invalid request"}, http.StatusBadRequest
+	}
+	e.Refund, e.Text = body.RefundRequest, body.Text
+	fault := NoFault
+	if s.opts.Fault != nil {
+		fault = s.opts.Fault(path, e.Key)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.record("POST", path, e.Key)
+	id := orderKey{e.Tenant, path + e.Key}
+	lost := map[string]string{"error": "injected failure"}
+	switch fault {
+	case Refuse:
+		return map[string]string{"error": "refused"}, http.StatusUnprocessableEntity
+	case Lose:
+		return lost, http.StatusServiceUnavailable
+	case Delay:
+		s.delayed[id] = append(s.delayed[id], e)
+		return lost, http.StatusServiceUnavailable
+	case NoFault, LoseReply:
+	}
+	receipt := s.apply(id, e)
+	for _, late := range s.delayed[id] {
+		s.apply(id, late)
+	}
+	delete(s.delayed, id)
+	if fault == LoseReply {
+		return lost, http.StatusServiceUnavailable
+	}
+	return receipt, http.StatusOK
+}
+
+// apply carries out a request once per key.
+func (s *Services) apply(id orderKey, e Effect) external.Receipt {
+	i, done := s.byKey[id]
+	if !done {
+		i = len(s.effects)
+		e.ID = fmt.Sprintf("%s_%d", strings.TrimSuffix(strings.TrimPrefix(e.Path, "/"), "s"), i+1)
+		s.effects, s.byKey[id] = append(s.effects, e), i
+	}
+	return external.Receipt{ID: s.effects[i].ID}
+}
+
+// Arrive carries out a request that was lost before, as if it had only been slow.
+func (s *Services) Arrive(tenant, path, key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.apply(orderKey{tenant, path + key}, Effect{Tenant: tenant, Key: key, Path: path})
+}
+
+// Effects returns what was carried out at one path, in order.
+func (s *Services) Effects(path string) []Effect {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var list []Effect
+	for _, e := range s.effects {
+		if e.Path == path {
+			list = append(list, e)
+		}
+	}
+	return list
+}
+
+// Requests returns the refund and message requests that arrived, as "METHOD path key".
+func (s *Services) Requests() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.log)
 }
 
 func found(v any, ok bool) (any, int) {

@@ -98,6 +98,17 @@ type executionResponse struct {
 	Result          json.RawMessage `json:"result,omitempty"`
 	ErrorCode       string          `json:"error_code,omitempty"`
 	FinishedAt      *time.Time      `json:"finished_at,omitempty"`
+	// Actions is only filled in for a single run.
+	Actions []actionResponse `json:"actions,omitempty"`
+}
+
+// actionResponse is something the agent did, or tried to do, outside this platform.
+type actionResponse struct {
+	Tool        string              `json:"tool"`
+	State       model.ToolCallState `json:"state"`
+	AmountPaise int64               `json:"amount_paise,omitempty"`
+	Reference   string              `json:"reference,omitempty"`
+	ErrorCode   string              `json:"error_code,omitempty"`
 }
 
 type usageResponse struct {
@@ -131,11 +142,17 @@ func (h *ExecutionHandler) Get(c echo.Context, req *getRequest) (*executionRespo
 	if err != nil {
 		return nil, errs.NotFound()
 	}
-	run, err := h.executions.Get(c.Request().Context(), middleware.Identity(c), id)
+	run, actions, err := h.executions.Get(c.Request().Context(), middleware.Identity(c), id)
 	if err != nil {
 		return nil, err
 	}
-	return toResponse(run), nil
+	res := toResponse(run)
+	for _, a := range actions {
+		res.Actions = append(res.Actions, actionResponse{
+			Tool: a.Tool, State: a.State, AmountPaise: a.AmountPaise, Reference: a.ProviderRef, ErrorCode: a.ErrorCode,
+		})
+	}
+	return res, nil
 }
 
 func (h *ExecutionHandler) Cancel(c echo.Context, req *getRequest) (*executionResponse, error) {
@@ -183,13 +200,21 @@ type listResponse struct {
 	NextCursor string               `json:"next_cursor,omitempty"`
 }
 
+func parseCursor(cursor string) (uuid.UUID, error) {
+	if cursor == "" {
+		return uuid.Nil, nil
+	}
+	id, err := uuid.Parse(cursor)
+	if err != nil {
+		return uuid.Nil, errs.BadRequest("Validation failed", errs.FieldError{Field: "cursor", Error: "is invalid"})
+	}
+	return id, nil
+}
+
 func (h *ExecutionHandler) List(c echo.Context, req *listRequest) (*listResponse, error) {
-	var before uuid.UUID
-	if req.Cursor != "" {
-		var err error
-		if before, err = uuid.Parse(req.Cursor); err != nil {
-			return nil, errs.BadRequest("Validation failed", errs.FieldError{Field: "cursor", Error: "is invalid"})
-		}
+	before, err := parseCursor(req.Cursor)
+	if err != nil {
+		return nil, err
 	}
 	list, next, err := h.executions.List(c.Request().Context(), middleware.Identity(c), model.State(req.State), before, req.Limit)
 	if err != nil {

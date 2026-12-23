@@ -18,6 +18,8 @@ const (
 	ErrorStepLimit          = "STEP_LIMIT_EXCEEDED"
 	ErrorTokenLimit         = "TOKEN_LIMIT_EXCEEDED" //nolint:gosec // an error code, not a credential
 	ErrorCostLimit          = "COST_LIMIT_EXCEEDED"
+	// ErrorUnresolved means that money may have moved. The scheduler keeps asking the provider.
+	ErrorUnresolved = "OPERATION_UNRESOLVED"
 )
 
 // Run is an execution that a worker holds, with what it needs to continue.
@@ -49,6 +51,7 @@ type Commit struct {
 	ErrorCode  string
 	Calls      []LLMCall
 	LostCall   bool // a model call may have been billed, but its usage is unknown
+	Action     *Action
 }
 
 // LLMCall records what one model call used. It holds no prompt or reply text.

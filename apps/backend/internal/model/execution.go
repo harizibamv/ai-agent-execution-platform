@@ -82,6 +82,7 @@ type Execution struct {
 	FinishedAt      *time.Time
 	ModelCalls      int
 	Used            Budget
+	OpenOperation   *uuid.UUID // a tool call whose outcome is not recorded yet
 }
 
 const (
@@ -99,6 +100,11 @@ const (
 	EventToolSucceeded      = "tool.succeeded"
 	EventToolFailed         = "tool.failed"
 	EventToolDenied         = "tool.denied"
+	EventToolDispatched     = "tool.dispatched"
+	EventToolUnknown        = "tool.unknown"
+	EventApprovalRequested  = "approval.requested"
+	EventApprovalDecided    = "approval.decided"
+	EventApprovalExpired    = "approval.expired"
 
 	OutboxDispatch = "execution.dispatch"
 )

@@ -342,7 +342,7 @@ func TestQueuedRunsReachAWorker(t *testing.T) {
 	scheduler := service.NewScheduler(h.db.Config.Scheduler,
 		repository.NewOutboxRepository(h.db.System), repository.NewMaintenanceRepository(h.db.System),
 		repository.NewRecoveryRepository(h.db.System, clock.System{}, idgen.V7{}),
-		job.NewPublisher(client), clock.System{}, h.metrics, &log)
+		job.NewPublisher(client), nil, clock.System{}, h.metrics, &log)
 	wg.Go(func() { assert.NoError(t, scheduler.Run(ctx)) })
 
 	const n = 30

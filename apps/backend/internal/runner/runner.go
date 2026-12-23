@@ -48,7 +48,9 @@ type Config struct {
 }
 
 const (
-	maxFailures       = 3
+	maxFailures = 3
+	// After this many failed attempts to learn an action's outcome, the scheduler takes over.
+	maxSettleFailures = 5
 	maxCommitAttempts = 6
 	// A side effect in flight is settled even if the run has no time left.
 	minToolTime = 30 * time.Second
@@ -197,9 +199,16 @@ func (r *Runner) fault(p Point) error {
 
 // stop returns the commit that ends or releases the run between two steps, or nil to continue.
 func (r *Runner) stop(run *model.Run) *model.Commit {
+	if run.OpenOperation != nil {
+		switch {
+		case run.Failures >= maxSettleFailures:
+			return &model.Commit{State: model.StateFailed, ErrorCode: model.ErrorUnresolved}
+		case r.draining.Load() && run.Failures > 0:
+			return &model.Commit{State: model.StateQueued} // the next worker continues
+		}
+		return nil // an action is in flight and must be settled before anything else
+	}
 	switch {
-	case run.State != model.StateRunning:
-		return nil // a side effect is in flight and must be settled first
 	case run.CancelRequested:
 		return &model.Commit{State: model.StateCancelled}
 	case run.Failures >= maxFailures:
@@ -220,7 +229,7 @@ func (r *Runner) advance(ctx context.Context, run *model.Run, log *zerolog.Logge
 		return r.commit(ctx, run, c)
 	}
 	remaining := time.Duration(run.Limits.MaxActiveSeconds)*time.Second - run.ActiveTime
-	if run.State == model.StateWaitingForTool {
+	if run.OpenOperation != nil {
 		remaining = max(remaining, minToolTime)
 	}
 	stepCtx, cancel := context.WithTimeout(ctx, remaining)
@@ -232,7 +241,7 @@ func (r *Runner) advance(ctx context.Context, run *model.Run, log *zerolog.Logge
 	}
 	result := "done"
 	if err != nil {
-		if errors.Is(stepCtx.Err(), context.DeadlineExceeded) && run.State == model.StateRunning {
+		if errors.Is(stepCtx.Err(), context.DeadlineExceeded) && run.OpenOperation == nil {
 			return r.commit(ctx, run, &model.Commit{State: model.StateTimedOut, ErrorCode: model.ErrorActiveTimeExceeded, LostCall: true})
 		}
 		result = "failed"
@@ -253,7 +262,18 @@ func (r *Runner) advance(ctx context.Context, run *model.Run, log *zerolog.Logge
 		kind = c.Step.Kind
 		c.Step.StartedAt = start.UTC()
 	}
-	if err = r.commit(ctx, run, c); err != nil {
+	err = r.commit(ctx, run, c)
+	if errors.Is(err, repository.ErrConflict) {
+		// Another run changed something that this action depends on. The next step checks again.
+		result = "conflict"
+		if err = r.wait(ctx, run.Failures); err != nil {
+			return err
+		}
+		err = r.commit(ctx, run, &model.Commit{
+			State: run.State, Step: &model.Step{Kind: kind, Failed: true, StartedAt: start.UTC()}, Calls: c.Calls, LostCall: c.LostCall,
+		})
+	}
+	if err != nil {
 		return err
 	}
 	r.metrics.StepDuration.WithLabelValues(kind, result).Observe(time.Since(start).Seconds())
@@ -293,7 +313,8 @@ func (r *Runner) commit(ctx context.Context, run *model.Run, c *model.Commit) er
 		if err == nil {
 			return r.fault(PointAfterCommit)
 		}
-		if errors.Is(err, repository.ErrLeaseLost) || errors.Is(err, repository.ErrInvalidTransition) || attempt+1 >= maxCommitAttempts {
+		if errors.Is(err, repository.ErrLeaseLost) || errors.Is(err, repository.ErrInvalidTransition) ||
+			errors.Is(err, repository.ErrOperationOpen) || errors.Is(err, repository.ErrConflict) || attempt+1 >= maxCommitAttempts {
 			return err
 		}
 		if waitErr := r.wait(ctx, attempt); waitErr != nil {

@@ -3,6 +3,7 @@
 package external
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -58,6 +59,35 @@ type Policy struct {
 	Text  string `json:"text"`
 }
 
+// Receipt proves that a service carried out a request.
+type Receipt struct {
+	ID string `json:"id"`
+}
+
+type RefundRequest struct {
+	OrderID     string `json:"order_id"`
+	Reason      string `json:"reason"`
+	AmountPaise int64  `json:"amount_paise"`
+}
+
+type Message struct {
+	CustomerID string `json:"customer_id"`
+	OrderID    string `json:"order_id"`
+	Text       string `json:"text"`
+}
+
+// RefundService and MessageService act at most once per key, however often a request is sent. Find returns
+// ErrNotFound when no request with this key has been carried out.
+type RefundService interface {
+	Refund(ctx context.Context, tenantID, key string, r RefundRequest) (*Receipt, error)
+	FindRefund(ctx context.Context, tenantID, key string) (*Receipt, error)
+}
+
+type MessageService interface {
+	Send(ctx context.Context, tenantID, key string, m Message) (*Receipt, error)
+	FindMessage(ctx context.Context, tenantID, key string) (*Receipt, error)
+}
+
 type OrderService interface {
 	Order(ctx context.Context, tenantID, orderID string) (*Order, error)
 }
@@ -74,10 +104,13 @@ var (
 	ErrNotFound = errors.New("not found")
 	// ErrUnavailable means that the service failed or did not answer. For a write, the outcome is unknown.
 	ErrUnavailable = errors.New("service unavailable")
+	// ErrRejected means that the service refused the request and did nothing.
+	ErrRejected = errors.New("request rejected")
 )
 
 const (
 	HeaderTenant    = "X-Tenant-ID"
+	HeaderKey       = "Idempotency-Key"
 	maxResponseSize = 256 << 10
 )
 
@@ -105,6 +138,40 @@ func (c *Client) Policy(ctx context.Context, tenantID, topic string) (*Policy, e
 	return get[Policy](ctx, c, tenantID, "/policies/"+url.PathEscape(topic))
 }
 
+func (c *Client) Refund(ctx context.Context, tenantID, key string, r RefundRequest) (*Receipt, error) {
+	return c.post(ctx, tenantID, "/refunds", key, r)
+}
+
+func (c *Client) FindRefund(ctx context.Context, tenantID, key string) (*Receipt, error) {
+	return get[Receipt](ctx, c, tenantID, "/refunds/"+url.PathEscape(key))
+}
+
+func (c *Client) Send(ctx context.Context, tenantID, key string, m Message) (*Receipt, error) {
+	return c.post(ctx, tenantID, "/messages", key, m)
+}
+
+func (c *Client) FindMessage(ctx context.Context, tenantID, key string) (*Receipt, error) {
+	return get[Receipt](ctx, c, tenantID, "/messages/"+url.PathEscape(key))
+}
+
+func (c *Client) post(ctx context.Context, tenantID, path, key string, body any) (*Receipt, error) {
+	data, err := json.Marshal(body)
+	if err != nil {
+		return nil, fmt.Errorf("encode request: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(data))
+	if err != nil {
+		return nil, fmt.Errorf("build request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(HeaderKey, key)
+	r, err := do[Receipt](c, req, tenantID)
+	if errors.Is(err, ErrNotFound) {
+		return nil, fmt.Errorf("%w: status 404", ErrUnavailable) // a wrong address is not an answer
+	}
+	return r, err
+}
+
 func get[T any](ctx context.Context, c *Client, tenantID, path string) (*T, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, http.NoBody)
 	if err != nil {
@@ -123,6 +190,8 @@ func do[T any](c *Client, req *http.Request, tenantID string) (*T, error) {
 	switch {
 	case res.StatusCode == http.StatusNotFound:
 		return nil, ErrNotFound
+	case res.StatusCode == http.StatusUnprocessableEntity:
+		return nil, ErrRejected
 	case res.StatusCode >= http.StatusInternalServerError || res.StatusCode == http.StatusTooManyRequests:
 		return nil, fmt.Errorf("%w: status %d", ErrUnavailable, res.StatusCode)
 	case res.StatusCode >= http.StatusMultipleChoices:

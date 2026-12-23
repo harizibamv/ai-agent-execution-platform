@@ -197,7 +197,7 @@ Zero rows means the worker lost the run: roll back, cancel its context, write no
 
 **Why Asynq's own recovery is not enough.** Asynq recovers a dead worker's task only once its lease has been expired for a further 30 seconds, so it misses the 30-second target. Asynq redelivery is therefore just a harmless duplicate. For the same reason the Asynq task ID is the **outbox row ID, never the execution ID**: a dead worker's task keeps its ID reserved, and reusing it would silently drop the recovery message.
 
-**Clock.** Leases use only the database clock, so clock differences between machines do not matter. Everything else uses an injected Go clock.
+**Clock.** Leases use only the database clock, so clock differences between machines do not matter. If that clock steps back, a lease that has just expired can become valid again. This is safe: if another worker has taken the run, the lease token has changed and the old worker is still rejected. In Docker Desktop on the loaded development laptop, steps of up to 1.7 s were measured. Production database hosts should slew their clock instead of stepping it. Everything else uses an injected Go clock.
 
 **Shutdown.** On SIGTERM a worker stops claiming, finishes its current step, returns its runs to QUEUED and then closes its connections.
 
@@ -272,6 +272,10 @@ Before the refund, transaction A checks everything again and changes APPROVED to
 | Active time | 5 min | Context deadline; excludes waiting for approval |
 | Total age | 48 h | Scheduler |
 | Failed steps in a row | 3 | Counter |
+
+**Real provider.** It is used only if `AGENTPLATFORM_LLM__PROVIDER=anthropic` and `ANTHROPIC_API_KEY` are both set. A refusal counts as a failed step. The API's automatic fallback to another model is not used, because that model's price is not covered by the reservation. Claude Opus 5.6 requires 30-day data retention at Anthropic.
+
+**Lost replies.** Only calls that the provider rejected before starting (429 and 5xx) are repeated within a step. After a timeout or a crash the call may have been billed, so its whole reservation counts as used.
 
 **Reserve, then spend.** Before a call, the worst case (counted input plus the output limit) must fit in what remains; the output limit is reduced to fit, or the run stops. The reservation is saved in the *previous* step's commit, so it costs no extra write. If a worker dies during a call, the reservation is counted as spent, so repeated crashes cannot hide usage.
 
@@ -473,7 +477,7 @@ Crashes are injected through a fault-point interface, which makes the 500 cases 
 
 Each milestone ends with every check passing, a local commit and an updated `docs/PROGRESS.md`.
 
-**Tools.** Only Go must be installed. Task, golangci-lint and govulncheck are pinned and run through Go, tern is used as a library, and k6 runs from its container image. Versions current on 2026-12-28: Go 1.27.5, Echo v4.16.6, pgx v5.14.1, tern v2.4.3, Asynq v0.26.0, go-redis v9.24.1, Testcontainers v0.45.0, OpenTelemetry v1.48.0, Anthropic SDK v1.84.0. Exact pins are settled in milestone 1.
+**Tools.** Only Go must be installed. Task, golangci-lint and govulncheck are pinned and run through Go, tern is used as a library, and k6 runs from its container image. Versions current on 2026-12-28: Go 1.27.5, Echo v4.16.6, pgx v5.14.1, tern v2.4.3, Asynq v0.26.0, go-redis v9.24.1, Testcontainers v0.45.0, OpenTelemetry v1.48.0, Anthropic SDK v2.27.0. Exact pins are settled in milestone 1.
 
 **Local memory plan** (container limits, target under 4 GB): PostgreSQL 1 GB, Redis 256 MB, API 256 MB, two workers at 384 MB, scheduler 128 MB, fakes 128 MB, Jaeger 384 MB, Prometheus 384 MB, Grafana 256 MB: about 3.5 GB. Host ports 18000–18099.
 

@@ -71,6 +71,8 @@ func (r *RecoveryRepository) RecoverExpired(ctx context.Context, limit int) ([]R
 			batch.Queue(`
 				UPDATE executions SET state = $2, version = version + 1, updated_at = $3, recoveries = recoveries + 1,
 					active_ms = `+spentActiveMS+`, active_since = NULL, lease_owner = NULL, lease_expires_at = NULL,
+					model_calls = model_calls + (reserved_tokens > 0)::int, tokens_used = tokens_used + reserved_tokens,
+					cost_used_nano_usd = cost_used_nano_usd + reserved_cost_nano_usd, reserved_tokens = 0, reserved_cost_nano_usd = 0,
 					last_event_seq = $4, error_code = $5, finished_at = $6, queued_at = $3, redispatch_at = $7, redispatches = 0
 				WHERE id = $1`, e.ID, string(to), now, e.LastEventSeq+1, errorCode, finishedAt, now.Add(redispatchAfter))
 			run := &model.Execution{ID: e.ID, TenantID: e.TenantID}

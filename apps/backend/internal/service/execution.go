@@ -12,10 +12,12 @@ import (
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/propagation"
 
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/agent"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/errs"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/auth"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/clock"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/idgen"
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/llm"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/model"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/repository"
 )
@@ -53,6 +55,9 @@ type SubmitRequest struct {
 func (s *ExecutionService) Submit(ctx context.Context, who auth.Identity, req SubmitRequest) (*model.Execution, bool, error) {
 	if who.Role != auth.RoleCustomer && who.Role != auth.RoleSupportAgent {
 		return nil, false, errs.Forbidden()
+	}
+	if llm.EstimateTokens(req.Input.Message) > agent.MaxMessageTokens {
+		return nil, false, errs.BadRequest("Validation failed", errs.FieldError{Field: "input.message", Error: "is too long"})
 	}
 	// Hashing the decoded request means that spacing and field order do not matter.
 	canonical, err := json.Marshal(req)

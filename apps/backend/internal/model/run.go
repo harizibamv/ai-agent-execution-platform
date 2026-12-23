@@ -15,6 +15,9 @@ const (
 	ErrorStepFailed         = "STEP_FAILED"
 	ErrorActiveTimeExceeded = "ACTIVE_TIME_EXCEEDED"
 	ErrorTooOld             = "MAX_AGE_EXCEEDED"
+	ErrorStepLimit          = "STEP_LIMIT_EXCEEDED"
+	ErrorTokenLimit         = "TOKEN_LIMIT_EXCEEDED" //nolint:gosec // an error code, not a credential
+	ErrorCostLimit          = "COST_LIMIT_EXCEEDED"
 )
 
 // Run is an execution that a worker holds, with what it needs to continue.
@@ -22,6 +25,7 @@ type Run struct {
 	Execution
 	Owner      string
 	LeaseToken int64
+	Reserved   Budget          // what the next model call may use
 	Checkpoint json.RawMessage // empty before the first step
 	ActiveTime time.Duration   // time already spent, without the current step
 	QueuedFor  time.Duration   // how long the run waited for this worker
@@ -43,6 +47,24 @@ type Commit struct {
 	Events     []NewEvent
 	Result     json.RawMessage
 	ErrorCode  string
+	Calls      []LLMCall
+	LostCall   bool // a model call may have been billed, but its usage is unknown
+}
+
+// LLMCall records what one model call used. It holds no prompt or reply text.
+type LLMCall struct {
+	Model      string
+	Purpose    string
+	Input      int64
+	CacheRead  int64
+	CacheWrite int64
+	Output     int64
+	Cost       int64 // nano-USD
+	Latency    time.Duration
+}
+
+func (c LLMCall) Used() Budget {
+	return Budget{Tokens: c.Input + c.CacheRead + c.CacheWrite + c.Output, CostNanoUSD: c.Cost}
 }
 
 type Step struct {

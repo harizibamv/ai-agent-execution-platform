@@ -36,10 +36,18 @@ type RunRepository struct {
 	db    *database.Database
 	clock clock.Clock
 	ids   idgen.Generator
+	call  model.Budget
 }
 
 func NewRunRepository(db *database.Database, clk clock.Clock, ids idgen.Generator) *RunRepository {
 	return &RunRepository{db: db, clock: clk, ids: ids}
+}
+
+// ReservingFor returns a repository that sets aside the cost of one model call for every step.
+func (r *RunRepository) ReservingFor(call model.Budget) *RunRepository {
+	c := *r
+	c.call = call
+	return &c
 }
 
 // Claim gives a queued run to one worker and loads its latest checkpoint.
@@ -53,11 +61,14 @@ func (r *RunRepository) Claim(ctx context.Context, tenantID string, id uuid.UUID
 		err := tx.QueryRow(ctx, `
 			UPDATE executions SET state = 'RUNNING', version = version + 1, updated_at = $5,
 				lease_owner = $3, lease_token = lease_token + 1, lease_expires_at = clock_timestamp() + $4,
-				active_since = clock_timestamp(), last_event_seq = last_event_seq + (lease_token = 0)::int
+				active_since = clock_timestamp(), last_event_seq = last_event_seq + (lease_token = 0)::int,
+				reserved_tokens = greatest(0, least($6, (limits->>'max_tokens')::bigint - tokens_used)),
+				reserved_cost_nano_usd = greatest(0, least($7, (limits->>'max_cost_nano_usd')::bigint - cost_used_nano_usd))
 			WHERE tenant_id = $1 AND id = $2 AND state = 'QUEUED'
-			RETURNING `+executionColumns+progressColumns+`, lease_token, active_ms, queued_at`,
-			tenantID, id, owner, ttl, now).
-			Scan(append(executionFields(&run.Execution), &run.LeaseToken, &activeMS, &queuedAt)...)
+			RETURNING `+executionColumns+progressColumns+`, lease_token, active_ms, queued_at, reserved_tokens, reserved_cost_nano_usd`,
+			tenantID, id, owner, ttl, now, r.call.Tokens, r.call.CostNanoUSD).
+			Scan(append(executionFields(&run.Execution), &run.LeaseToken, &activeMS, &queuedAt,
+				&run.Reserved.Tokens, &run.Reserved.CostNanoUSD)...)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotClaimable
 		}
@@ -134,6 +145,18 @@ func (r *RunRepository) Commit(ctx context.Context, run *model.Run, c *model.Com
 	}
 	next.LastEventSeq += int64(len(events))
 	next.Result, next.ErrorCode = c.Result, c.ErrorCode
+	for _, call := range c.Calls {
+		next.ModelCalls++
+		next.Used = next.Used.Add(call.Used())
+	}
+	if c.LostCall && run.Reserved.Tokens > 0 {
+		next.ModelCalls++
+		next.Used = next.Used.Add(run.Reserved)
+	}
+	next.Reserved = model.Budget{}
+	if c.State == model.StateRunning {
+		next.Reserved = run.Limits.Remaining(next.Used, r.call)
+	}
 	if c.State.Terminal() {
 		next.FinishedAt = &now
 	}
@@ -156,7 +179,8 @@ func (r *RunRepository) Commit(ctx context.Context, run *model.Run, c *model.Com
 				queued_at = CASE WHEN $6 = 'QUEUED' THEN $7 ELSE queued_at END,
 				redispatch_at = CASE WHEN $6 = 'QUEUED' THEN $17 ELSE redispatch_at END,
 				redispatches = 0,
-				pause_requested = pause_requested AND $6 <> 'PAUSED'
+				pause_requested = pause_requested AND $6 <> 'PAUSED',
+				model_calls = $18, tokens_used = $19, cost_used_nano_usd = $20, reserved_tokens = $21, reserved_cost_nano_usd = $22
 			WHERE tenant_id = $1 AND id = $2 AND version = $3 AND lease_token = $4 AND lease_owner = $5
 				AND lease_expires_at > clock_timestamp() AND ($6 <> 'PAUSED' OR pause_requested)
 			RETURNING active_ms, cancel_requested, pause_requested`,
@@ -164,6 +188,7 @@ func (r *RunRepository) Commit(ctx context.Context, run *model.Run, c *model.Com
 			string(c.State), now, c.State.Held(), ttl,
 			next.Steps, next.Failures, c.Checkpoint != nil,
 			next.LastEventSeq, c.Result, c.ErrorCode, next.FinishedAt, now.Add(redispatchAfter),
+			next.ModelCalls, next.Used.Tokens, next.Used.CostNanoUSD, next.Reserved.Tokens, next.Reserved.CostNanoUSD,
 		).Scan(&activeMS, &next.CancelRequested, &next.PauseRequested)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrLeaseLost
@@ -181,6 +206,17 @@ func (r *RunRepository) Commit(ctx context.Context, run *model.Run, c *model.Com
 			}
 			batch.Queue(`INSERT INTO execution_steps (tenant_id, execution_id, seq, kind, state, worker, started_at, finished_at)
 				VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`, run.TenantID, run.ID, next.Steps, c.Step.Kind, state, run.Owner, c.Step.StartedAt, now)
+		}
+		for _, call := range c.Calls {
+			id, err := r.ids.New()
+			if err != nil {
+				return fmt.Errorf("create model call id: %w", err)
+			}
+			batch.Queue(`INSERT INTO llm_calls (id, tenant_id, execution_id, step, model, purpose, input_tokens, cache_read_tokens,
+				cache_write_tokens, output_tokens, cost_nano_usd, latency_ms, created_at)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+				id, run.TenantID, run.ID, next.Steps, call.Model, call.Purpose, call.Input, call.CacheRead,
+				call.CacheWrite, call.Output, call.Cost, call.Latency.Milliseconds(), now)
 		}
 		if c.Checkpoint != nil {
 			batch.Queue(`INSERT INTO checkpoints (tenant_id, execution_id, seq, data, created_at) VALUES ($1, $2, $3, $4, $5)`,

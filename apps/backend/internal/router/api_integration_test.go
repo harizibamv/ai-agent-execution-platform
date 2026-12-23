@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/agent"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/auth"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/clock"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/idgen"
@@ -133,6 +134,7 @@ func TestSubmitRejectsBadRequests(t *testing.T) {
 		{"blank message", "k", `{"agent":"support-resolution","input":{"order_id":"o","message":"  "}}`, alice, 400},
 		{"unknown agent", "k", `{"agent":"x","input":{"order_id":"o","message":"m"}}`, alice, 400},
 		{"too large", "k", `{"agent":"` + strings.Repeat("x", 20<<10) + `"}`, alice, 413},
+		{"message over its token budget", "k", `{"agent":"support-resolution","input":{"order_id":"o","message":"` + strings.Repeat("x", 3*agent.MaxMessageTokens+1) + `"}}`, alice, 400},
 		{"role may not submit", "k", valid, operator, 403},
 		{"unknown tenant", "k", valid, auth.Identity{TenantID: "ghost", UserID: "u", Role: auth.RoleCustomer}, 403},
 	}
@@ -211,6 +213,13 @@ func TestR7_RowLevelSecurityWithoutTenantFilter(t *testing.T) {
 	require.NoError(t, a.db.App.WithTenant(ctx, apptest.TenantB, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, "UPDATE executions SET agent = 'hacked'")
 		assert.EqualValues(t, 1, tag.RowsAffected())
+		return err
+	}))
+	a.db.Exec(t, `INSERT INTO llm_calls SELECT gen_random_uuid(), tenant_id, id, 1, 'fake', 'plan', 1, 0, 0, 1, 1, 1, now() FROM executions`)
+	require.NoError(t, a.db.App.WithTenant(ctx, apptest.TenantB, func(tx pgx.Tx) error {
+		var n int
+		err := tx.QueryRow(ctx, "SELECT count(*) FROM llm_calls").Scan(&n)
+		assert.Equal(t, 1, n, "llm_calls: only the tenant's own row")
 		return err
 	}))
 	err := a.db.App.WithTenant(ctx, apptest.TenantB, func(tx pgx.Tx) error {

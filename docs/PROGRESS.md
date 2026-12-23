@@ -4,7 +4,7 @@
 |---|---|
 | 1 Foundation | Done, 2026-12-29 |
 | 2 Durable runner | Done, 2026-12-29 |
-| 3 Agent loop | Not started |
+| 3 Agent loop | Built, 2026-12-29. Two checks are open, see below |
 | 4 Side effects and approval | Not started |
 | 5 Operations | Not started |
 | 6 Proof | Not started |
@@ -13,10 +13,11 @@
 
 | Rule | Tests | State |
 |---|---|---|
-| R1, R4, R5 | | Not started |
-| R2 | `TestR2_OnlyListedTransitionsAreAllowed`, `TestR2_DatabaseAllowsTheSameTransitionsAsGo`, `TestR2_CommitRejectsAnIllegalTransition` | Passing. Model replies are tested in milestone 3 |
+| R1, R5 | | Not started |
+| R2 | `TestR2_OnlyListedTransitionsAreAllowed`, `TestR2_DatabaseAllowsTheSameTransitionsAsGo`, `TestR2_CommitRejectsAnIllegalTransition`, `TestR2_ModelRepliesCannotSetTheState` | Passing |
 | R3 | `TestR3_ExpiredLeaseCannotWrite`, `TestR3_PausedWorkerWakesUpAndIsRejected` | Passing |
-| R6 | `TestR6_ActiveTimeLimitStopsTheRun` | Time limit only |
+| R4 | `TestR4_ReadOnlyToolsNeedValidAuthorizedArguments` | Schema and authorization, for read-only tools. No tool with side effects exists yet |
+| R6 | `TestR6_ActiveTimeLimitStopsTheRun`, `..._StepLimitStopsAModelThatNeverFinishes`, `..._TokenAndCostLimitsHoldBeforeEachCall`, `..._ReportedOveruseStopsTheRun`, `..._LostCallsCountWithTheirReservation` | Passing |
 | R7 | `TestR7_ForgedMessageCannotClaimAnotherTenantsRun`, `TestR7_OtherTenantsRunsLookNonexistent`, `TestR7_RowLevelSecurityWithoutTenantFilter` | Passing for the routes that exist |
 | R8 | `TestR8_SameKeyAndBodyReturnsSameRun`, `..._SameKeyDifferentBodyConflicts`, `..._ConcurrentIdenticalRequestsCreateOneRun`, `..._ExpiredKeyStartsANewRun` | Passing |
 
@@ -63,3 +64,18 @@ Changes to the design:
 - Migration 002 cannot be reversed.
 
 Known problem: integration tests had connection timeouts when they ran while Go was compiling on this laptop. The test task now compiles first; the suite then passed three times in a row.
+
+## Milestone 3
+
+Plan, gather and act; read-only tools with schema and authorization checks; the fake model and the Anthropic client; usage records and reservations; the `worker` and `fakes` modes.
+
+- The Anthropic client is tested only against a local stub server. The real API has never been called.
+- Its default is off: it needs `AGENTPLATFORM_LLM__PROVIDER=anthropic` and `ANTHROPIC_API_KEY`.
+- If the provider reports more usage than it was allowed, the record shows the real number and the run stops before the next call.
+
+**Open checks.** Format, vet, golangci-lint, govulncheck and all unit and integration tests passed. Not done yet:
+
+- Race detector: no result. One attempt failed because the Go build cache was cleared during the build, the next was stopped because the laptop ran out of memory.
+- Manual run of the Compose stack with two workers and the fake services.
+
+Known problem: `ExpireLease` in the tests set the expiry to exactly "now", and a test failed when the clock of the Docker VM stepped back (measured: up to 1.7 s, on a fully loaded laptop). The helper now sets it one minute back. Section 5 of the design explains why such a step is safe.

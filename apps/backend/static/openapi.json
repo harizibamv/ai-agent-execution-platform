@@ -814,6 +814,21 @@
           "finished_at": {
             "type": "string",
             "format": "date-time"
+          },
+          "usage": {
+            "type": "object",
+            "description": "A model call that was lost in a crash counts with its full reservation.",
+            "properties": {
+              "model_calls": {
+                "type": "integer"
+              },
+              "tokens": {
+                "type": "integer"
+              },
+              "cost_nano_usd": {
+                "type": "integer"
+              }
+            }
           }
         }
       },

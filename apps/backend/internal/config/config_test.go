@@ -41,6 +41,8 @@ func TestLoadReturnsErrorsInsteadOfExiting(t *testing.T) {
 		"short local secret":         validEnv("AGENTPLATFORM_AUTH__LOCAL_SECRET=short"),
 		"unparseable duration":       validEnv("AGENTPLATFORM_SERVER__READ_TIMEOUT=soon"),
 		"clerk without a key":        validEnv("AGENTPLATFORM_AUTH__PROVIDER=clerk"),
+		"real model without a key":   validEnv("AGENTPLATFORM_LLM__PROVIDER=anthropic"),
+		"unknown model provider":     validEnv("AGENTPLATFORM_LLM__PROVIDER=other"),
 	}
 	for name, environ := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -48,4 +50,13 @@ func TestLoadReturnsErrorsInsteadOfExiting(t *testing.T) {
 			require.Error(t, err)
 		})
 	}
+}
+
+func TestTheRealModelMustBeChosenExplicitly(t *testing.T) {
+	cfg, err := Load(validEnv("ANTHROPIC_API_KEY=key"))
+	require.NoError(t, err)
+	assert.Equal(t, "fake", cfg.LLM.Provider, "a key alone never costs money")
+	cfg, err = Load(validEnv("ANTHROPIC_API_KEY=key", "AGENTPLATFORM_LLM__PROVIDER=anthropic"))
+	require.NoError(t, err)
+	assert.Equal(t, "key", cfg.LLM.APIKey)
 }

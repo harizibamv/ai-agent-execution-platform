@@ -40,6 +40,24 @@ func DefaultLimits() Limits {
 	return Limits{MaxSteps: 15, MaxTokens: 60_000, MaxCostNanoUSD: 500_000_000, MaxActiveSeconds: 300}
 }
 
+// Budget is an amount of model use.
+type Budget struct {
+	Tokens      int64
+	CostNanoUSD int64
+}
+
+func (b Budget) Add(o Budget) Budget {
+	return Budget{Tokens: b.Tokens + o.Tokens, CostNanoUSD: b.CostNanoUSD + o.CostNanoUSD}
+}
+
+// Remaining is what a run may still use, but at most atMost.
+func (l Limits) Remaining(used, atMost Budget) Budget {
+	return Budget{
+		Tokens:      max(0, min(atMost.Tokens, l.MaxTokens-used.Tokens)),
+		CostNanoUSD: max(0, min(atMost.CostNanoUSD, l.MaxCostNanoUSD-used.CostNanoUSD)),
+	}
+}
+
 type Execution struct {
 	ID           uuid.UUID
 	TenantID     string
@@ -62,6 +80,8 @@ type Execution struct {
 	Result          json.RawMessage
 	ErrorCode       string
 	FinishedAt      *time.Time
+	ModelCalls      int
+	Used            Budget
 }
 
 const (
@@ -75,6 +95,10 @@ const (
 	EventExecutionTimedOut  = "execution.timed_out"
 	EventStepCompleted      = "step.completed"
 	EventStepFailed         = "step.failed"
+	EventPlanCreated        = "plan.created"
+	EventToolSucceeded      = "tool.succeeded"
+	EventToolFailed         = "tool.failed"
+	EventToolDenied         = "tool.denied"
 
 	OutboxDispatch = "execution.dispatch"
 )

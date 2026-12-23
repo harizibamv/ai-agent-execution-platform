@@ -92,11 +92,18 @@ type executionResponse struct {
 	UpdatedAt   time.Time    `json:"updated_at"`
 
 	Steps           int             `json:"steps"`
+	Usage           usageResponse   `json:"usage"`
 	CancelRequested bool            `json:"cancel_requested"`
 	PauseRequested  bool            `json:"pause_requested"`
 	Result          json.RawMessage `json:"result,omitempty"`
 	ErrorCode       string          `json:"error_code,omitempty"`
 	FinishedAt      *time.Time      `json:"finished_at,omitempty"`
+}
+
+type usageResponse struct {
+	ModelCalls  int   `json:"model_calls"`
+	Tokens      int64 `json:"tokens"`
+	CostNanoUSD int64 `json:"cost_nano_usd"`
 }
 
 func toResponse(e *model.Execution) *executionResponse {
@@ -107,6 +114,7 @@ func toResponse(e *model.Execution) *executionResponse {
 	return &executionResponse{
 		ExecutionID: e.ID, Agent: e.Agent, State: e.State, Version: e.Version, OrderID: e.Input.OrderID,
 		Limits: e.Limits, CreatedAt: e.CreatedAt.UTC(), UpdatedAt: e.UpdatedAt.UTC(),
+		Usage: usageResponse{ModelCalls: e.ModelCalls, Tokens: e.Used.Tokens, CostNanoUSD: e.Used.CostNanoUSD},
 		Steps: e.Steps, CancelRequested: e.CancelRequested, PauseRequested: e.PauseRequested,
 		Result: e.Result, ErrorCode: e.ErrorCode, FinishedAt: e.FinishedAt,
 	}

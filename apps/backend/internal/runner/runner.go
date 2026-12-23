@@ -233,11 +233,17 @@ func (r *Runner) advance(ctx context.Context, run *model.Run, log *zerolog.Logge
 	result := "done"
 	if err != nil {
 		if errors.Is(stepCtx.Err(), context.DeadlineExceeded) && run.State == model.StateRunning {
-			return r.commit(ctx, run, &model.Commit{State: model.StateTimedOut, ErrorCode: model.ErrorActiveTimeExceeded})
+			return r.commit(ctx, run, &model.Commit{State: model.StateTimedOut, ErrorCode: model.ErrorActiveTimeExceeded, LostCall: true})
 		}
 		result = "failed"
 		log.Warn().Err(err).Int("failures", run.Failures+1).Msg("step failed")
-		c = &model.Commit{State: run.State, Step: &model.Step{Kind: "error", Failed: true}}
+		c = &model.Commit{State: run.State, Step: &model.Step{Kind: "error", Failed: true}, LostCall: true}
+		if err = r.wait(ctx, run.Failures); err != nil {
+			return err
+		}
+	}
+	if c.Step != nil && c.Step.Failed && result == "done" {
+		result = "failed"
 		if err = r.wait(ctx, run.Failures); err != nil {
 			return err
 		}

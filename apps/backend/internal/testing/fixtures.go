@@ -47,10 +47,11 @@ func (db *DB) Exec(t *testing.T, sql string, args ...any) {
 	require.NoError(t, err)
 }
 
-// ExpireLease makes the run's lease end now, as if its worker had been silent for the whole lease.
+// ExpireLease makes the run's lease look long expired, as if its worker had been silent. "Now" would not be
+// enough: the clock of a Docker VM was measured to step back by up to 1.7 s, which makes the lease valid again.
 func (db *DB) ExpireLease(t *testing.T, id uuid.UUID) {
 	t.Helper()
-	db.Exec(t, "UPDATE executions SET lease_expires_at = clock_timestamp() WHERE id = $1", id)
+	db.Exec(t, "UPDATE executions SET lease_expires_at = clock_timestamp() - interval '1 minute' WHERE id = $1", id)
 }
 
 // Strings returns the first column of a query as text.

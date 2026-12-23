@@ -13,25 +13,34 @@ import (
 	"time"
 
 	"github.com/joho/godotenv"
+	"github.com/rs/zerolog"
 
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/agent"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/config"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/database"
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/external"
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/fakes"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/auth"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/clock"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/idgen"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/job"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/telemetry"
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/llm"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/logger"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/repository"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/router"
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/runner"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/server"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/service"
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/tools"
 )
 
 const usage = `usage: agentplatform <mode>
 
   api        serve the HTTP API
+  worker     run agents
   scheduler  relay the outbox and apply retention rules
+  fakes      serve invented orders, deliveries and policies (development only)
   migrate    apply database migrations and exit (-seed-dev tenant1,tenant2 also creates tenants)
   token      print a development token (-tenant, -user, -role, -ttl)`
 
@@ -58,8 +67,10 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 	switch mode, rest := args[0], args[1:]; mode {
-	case "api", "scheduler":
+	case "api", "scheduler", "worker":
 		return serve(ctx, cfg, mode)
+	case "fakes":
+		return serveFakes(ctx, cfg)
 	case "migrate":
 		return migrate(ctx, cfg, rest)
 	case "token":
@@ -96,6 +107,12 @@ func serve(ctx context.Context, cfg *config.Config, mode string) (err error) {
 		}
 		components = append(components, server.HTTP(&cfg.Server, cfg.Server.Port,
 			router.NewAPI(srv, verifier, clock.System{}, idgen.V7{})))
+	case "worker":
+		component, err := newWorker(cfg, srv, &log)
+		if err != nil {
+			return err
+		}
+		components = append(components, component)
 	case "scheduler":
 		components = append(components, service.NewScheduler(cfg.Scheduler,
 			repository.NewOutboxRepository(srv.DB), repository.NewMaintenanceRepository(srv.DB),
@@ -106,6 +123,36 @@ func serve(ctx context.Context, cfg *config.Config, mode string) (err error) {
 	err = server.Run(ctx, cfg.Server.ShutdownTimeout+5*time.Second, components...)
 	log.Info().Err(err).Msg("stopped")
 	return err
+}
+
+func newWorker(cfg *config.Config, srv *server.Server, log *zerolog.Logger) (server.Component, error) {
+	var provider llm.Provider = llm.Fake{Latency: cfg.LLM.FakeLatency}
+	if cfg.LLM.Provider == "anthropic" {
+		provider = llm.NewAnthropic(cfg.LLM.APIKey, cfg.LLM.Model, cfg.LLM.Timeout)
+	}
+	services := external.NewClient(cfg.Services.URL, cfg.Services.Timeout)
+	a, err := agent.New(llm.Retrying{Provider: provider}, tools.NewRegistry(tools.Services{Orders: services, Deliveries: services, Policies: services}))
+	if err != nil {
+		return nil, err
+	}
+	owner, err := idgen.V7{}.New()
+	if err != nil {
+		return nil, fmt.Errorf("create worker id: %w", err)
+	}
+	log.Info().Stringer("worker", owner).Str("model", provider.Model()).Int("concurrency", cfg.Worker.Concurrency).Msg("worker ready")
+	r := runner.New(runner.Config{
+		Owner: owner.String(), LeaseTTL: cfg.Worker.LeaseTTL, RenewEvery: cfg.Worker.RenewInterval, RetryDelay: 200 * time.Millisecond,
+	}, repository.NewRunRepository(srv.DB, clock.System{}, idgen.V7{}).ReservingFor(a.CallBudget()), a, srv.Metrics, log)
+	consume := job.NewConsumer(srv.Redis, cfg.Worker.Concurrency, cfg.Server.ShutdownTimeout, log)
+	return func(ctx context.Context) error { return r.Run(ctx, consume) }, nil
+}
+
+func serveFakes(ctx context.Context, cfg *config.Config) error {
+	if cfg.IsProduction() {
+		return errors.New("the fake services are not allowed in production")
+	}
+	services := fakes.New(fakes.Options{Latency: cfg.Fakes.Latency, FailureRate: cfg.Fakes.FailureRate, Seed: cfg.Fakes.Seed})
+	return server.Run(ctx, cfg.Server.ShutdownTimeout, server.HTTP(&cfg.Server, cfg.Fakes.Port, services.Handler()))
 }
 
 func migrate(ctx context.Context, cfg *config.Config, args []string) error {

@@ -26,6 +26,9 @@ type Config struct {
 	RateLimit     RateLimitConfig     `koanf:"rate_limit"`
 	Scheduler     SchedulerConfig     `koanf:"scheduler"`
 	Worker        WorkerConfig        `koanf:"worker"`
+	LLM           LLMConfig           `koanf:"llm"`
+	Services      ServicesConfig      `koanf:"services"`
+	Fakes         FakesConfig         `koanf:"fakes"`
 	Observability ObservabilityConfig `koanf:"observability"`
 }
 
@@ -98,6 +101,28 @@ type WorkerConfig struct {
 	RenewInterval time.Duration `koanf:"renew_interval" validate:"min=100ms"`
 }
 
+// LLMConfig uses the fake model unless the real one is chosen explicitly, because the real one costs money.
+type LLMConfig struct {
+	Provider string        `koanf:"provider" validate:"oneof=fake anthropic"`
+	Model    string        `koanf:"model" validate:"required"`
+	Timeout  time.Duration `koanf:"timeout" validate:"min=1s"`
+	// APIKey comes from ANTHROPIC_API_KEY.
+	APIKey      string        `koanf:"-" validate:"required_if=Provider anthropic"`
+	FakeLatency time.Duration `koanf:"fake_latency" validate:"min=0"`
+}
+
+type ServicesConfig struct {
+	URL     string        `koanf:"url" validate:"required,url"`
+	Timeout time.Duration `koanf:"timeout" validate:"min=10ms"`
+}
+
+type FakesConfig struct {
+	Port        int           `koanf:"port" validate:"min=1,max=65535"`
+	Latency     time.Duration `koanf:"latency" validate:"min=0"`
+	FailureRate float64       `koanf:"failure_rate" validate:"min=0,max=1"`
+	Seed        uint64        `koanf:"seed"`
+}
+
 func defaults() *Config {
 	return &Config{
 		Server: ServerConfig{
@@ -116,6 +141,9 @@ func defaults() *Config {
 			RecoveryInterval: 2 * time.Second, MaxRunAge: 48 * time.Hour, CheckpointRetention: 7 * 24 * time.Hour,
 		},
 		Worker:        WorkerConfig{Concurrency: 200, LeaseTTL: 15 * time.Second, RenewInterval: 5 * time.Second},
+		LLM:           LLMConfig{Provider: "fake", Model: "claude-opus-5-6", Timeout: time.Minute, FakeLatency: 500 * time.Millisecond},
+		Services:      ServicesConfig{URL: "http://localhost:18020", Timeout: 3 * time.Second},
+		Fakes:         FakesConfig{Port: 18020, Latency: 30 * time.Millisecond, Seed: 1},
 		Observability: defaultObservability(),
 	}
 }
@@ -143,6 +171,11 @@ func Load(environ []string) (*Config, error) {
 	cfg := defaults()
 	if err = k.Unmarshal("", cfg); err != nil {
 		return nil, fmt.Errorf("parse configuration: %w", err)
+	}
+	for _, entry := range environ {
+		if key, ok := strings.CutPrefix(entry, "ANTHROPIC_API_KEY="); ok {
+			cfg.LLM.APIKey = key
+		}
 	}
 	if err = cfg.validate(); err != nil {
 		return nil, fmt.Errorf("invalid configuration: %w", err)

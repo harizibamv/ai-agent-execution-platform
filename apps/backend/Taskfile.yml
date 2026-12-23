@@ -48,8 +48,13 @@ tasks:
     cmds: [go test -count=1 ./...]
   test:
     desc: unit and integration tests on real PostgreSQL and Redis (needs Docker)
-    cmds: ['{{.WITH_STORES}} go test -tags integration -count=1 -parallel 4 -timeout 5m ./...']
+    # Compiling first keeps the build from starving the containers, which caused connection timeouts.
+    cmds:
+      - go test -tags integration -run '^$' ./...
+      - '{{.WITH_STORES}} go test -tags integration -count=1 -parallel 4 -timeout 5m ./...'
   test:race:
     desc: the same tests with the race detector (needs a C compiler)
     env: { CGO_ENABLED: '1' }
-    cmds: ['{{.WITH_STORES}} go test -race -tags integration -count=1 -parallel 4 -timeout 8m ./...']
+    cmds:
+      - go test -race -tags integration -run '^$' ./...
+      - '{{.WITH_STORES}} go test -race -tags integration -count=1 -parallel 4 -timeout 8m ./...'

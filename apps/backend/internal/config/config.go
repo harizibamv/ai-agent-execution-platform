@@ -25,6 +25,7 @@ type Config struct {
 	Auth          AuthConfig          `koanf:"auth"`
 	RateLimit     RateLimitConfig     `koanf:"rate_limit"`
 	Scheduler     SchedulerConfig     `koanf:"scheduler"`
+	Worker        WorkerConfig        `koanf:"worker"`
 	Observability ObservabilityConfig `koanf:"observability"`
 }
 
@@ -85,6 +86,16 @@ type SchedulerConfig struct {
 	OutboxPollInterval time.Duration `koanf:"outbox_poll_interval" validate:"min=10ms"`
 	OutboxBatchSize    int           `koanf:"outbox_batch_size" validate:"min=1,max=1000"`
 	EventRetention     time.Duration `koanf:"event_retention" validate:"min=24h"`
+	RecoveryInterval   time.Duration `koanf:"recovery_interval" validate:"min=10ms"`
+	MaxRunAge          time.Duration `koanf:"max_run_age" validate:"min=1m"`
+	// A waiting run resumes from its checkpoint, so checkpoints must outlive the oldest run.
+	CheckpointRetention time.Duration `koanf:"checkpoint_retention" validate:"min=24h,gtfield=MaxRunAge"`
+}
+
+type WorkerConfig struct {
+	Concurrency   int           `koanf:"concurrency" validate:"min=1,max=2000"`
+	LeaseTTL      time.Duration `koanf:"lease_ttl" validate:"min=3s"`
+	RenewInterval time.Duration `koanf:"renew_interval" validate:"min=100ms"`
 }
 
 func defaults() *Config {
@@ -102,7 +113,9 @@ func defaults() *Config {
 		RateLimit: RateLimitConfig{UserPerSecond: 10, UserBurst: 20, TenantPerSecond: 200, TenantBurst: 400},
 		Scheduler: SchedulerConfig{
 			OutboxPollInterval: 100 * time.Millisecond, OutboxBatchSize: 200, EventRetention: 30 * 24 * time.Hour,
+			RecoveryInterval: 2 * time.Second, MaxRunAge: 48 * time.Hour, CheckpointRetention: 7 * 24 * time.Hour,
 		},
+		Worker:        WorkerConfig{Concurrency: 200, LeaseTTL: 15 * time.Second, RenewInterval: 5 * time.Second},
 		Observability: defaultObservability(),
 	}
 }
@@ -143,6 +156,9 @@ func (c *Config) validate() error {
 	}
 	if _, _, err := net.SplitHostPort(c.Redis.Address); err != nil || strings.Contains(c.Redis.Address, "://") {
 		return errors.New("redis.address must be host:port, not a URL")
+	}
+	if c.Worker.RenewInterval*2 > c.Worker.LeaseTTL {
+		return errors.New("worker.renew_interval must be at most half of worker.lease_ttl")
 	}
 	if c.IsProduction() && c.Auth.Provider == "local" {
 		return errors.New("auth.provider=local is not allowed in production")

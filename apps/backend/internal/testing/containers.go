@@ -153,7 +153,8 @@ func baseConfig(address string) (*config.Config, error) {
 		},
 		Auth:      config.AuthConfig{Provider: "local", LocalSecret: "0123456789abcdef0123456789abcdef"},
 		RateLimit: config.RateLimitConfig{UserPerSecond: 10_000, UserBurst: 10_000, TenantPerSecond: 10_000, TenantBurst: 10_000},
-		Scheduler: config.SchedulerConfig{OutboxPollInterval: 10 * time.Millisecond, OutboxBatchSize: 100, EventRetention: 30 * 24 * time.Hour},
+		Scheduler: config.SchedulerConfig{OutboxPollInterval: 10 * time.Millisecond, OutboxBatchSize: 100, EventRetention: 30 * 24 * time.Hour,
+			RecoveryInterval: 100 * time.Millisecond, MaxRunAge: 48 * time.Hour, CheckpointRetention: 7 * 24 * time.Hour},
 	}, nil
 }
 

@@ -1,6 +1,8 @@
 package handler
 
 import (
+	"context"
+	"encoding/json"
 	"regexp"
 	"strings"
 	"time"
@@ -9,6 +11,7 @@ import (
 	"github.com/labstack/echo/v4"
 
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/errs"
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/auth"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/middleware"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/model"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/service"
@@ -87,12 +90,25 @@ type executionResponse struct {
 	Limits      model.Limits `json:"limits"`
 	CreatedAt   time.Time    `json:"created_at"`
 	UpdatedAt   time.Time    `json:"updated_at"`
+
+	Steps           int             `json:"steps"`
+	CancelRequested bool            `json:"cancel_requested"`
+	PauseRequested  bool            `json:"pause_requested"`
+	Result          json.RawMessage `json:"result,omitempty"`
+	ErrorCode       string          `json:"error_code,omitempty"`
+	FinishedAt      *time.Time      `json:"finished_at,omitempty"`
 }
 
 func toResponse(e *model.Execution) *executionResponse {
+	if e.FinishedAt != nil {
+		utc := e.FinishedAt.UTC()
+		e.FinishedAt = &utc
+	}
 	return &executionResponse{
 		ExecutionID: e.ID, Agent: e.Agent, State: e.State, Version: e.Version, OrderID: e.Input.OrderID,
 		Limits: e.Limits, CreatedAt: e.CreatedAt.UTC(), UpdatedAt: e.UpdatedAt.UTC(),
+		Steps: e.Steps, CancelRequested: e.CancelRequested, PauseRequested: e.PauseRequested,
+		Result: e.Result, ErrorCode: e.ErrorCode, FinishedAt: e.FinishedAt,
 	}
 }
 
@@ -108,6 +124,32 @@ func (h *ExecutionHandler) Get(c echo.Context, req *getRequest) (*executionRespo
 		return nil, errs.NotFound()
 	}
 	run, err := h.executions.Get(c.Request().Context(), middleware.Identity(c), id)
+	if err != nil {
+		return nil, err
+	}
+	return toResponse(run), nil
+}
+
+func (h *ExecutionHandler) Cancel(c echo.Context, req *getRequest) (*executionResponse, error) {
+	return control(c, req, h.executions.Cancel)
+}
+
+func (h *ExecutionHandler) Pause(c echo.Context, req *getRequest) (*executionResponse, error) {
+	return control(c, req, h.executions.Pause)
+}
+
+func (h *ExecutionHandler) Resume(c echo.Context, req *getRequest) (*executionResponse, error) {
+	return control(c, req, h.executions.Resume)
+}
+
+func control(
+	c echo.Context, req *getRequest, act func(context.Context, auth.Identity, uuid.UUID) (*model.Execution, error),
+) (*executionResponse, error) {
+	id, err := uuid.Parse(req.ID)
+	if err != nil {
+		return nil, errs.NotFound()
+	}
+	run, err := act(c.Request().Context(), middleware.Identity(c), id)
 	if err != nil {
 		return nil, err
 	}

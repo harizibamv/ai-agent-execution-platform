@@ -122,7 +122,7 @@ func TestMaintenance(t *testing.T) {
 		old.AddDate(0, 0, 1).Format(time.DateOnly)+" 00:00+00')")
 	require.NoError(t, err)
 
-	require.NoError(t, maintenance.MaintainEventPartitions(ctx, 30*24*time.Hour))
+	require.NoError(t, maintenance.MaintainPartitions(ctx, 30*24*time.Hour, 7*24*time.Hour))
 	assert.False(t, exists(old), "expired partition is dropped")
 	assert.True(t, exists(time.Now()))
 	assert.True(t, exists(time.Now().AddDate(0, 0, 7)))

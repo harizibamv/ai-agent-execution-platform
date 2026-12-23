@@ -9,6 +9,7 @@ import (
 const (
 	CodeIdempotencyConflict = "IDEMPOTENCY_CONFLICT"
 	CodeRateLimited         = "RATE_LIMITED"
+	CodeInvalidState        = "INVALID_STATE"
 )
 
 type FieldError struct {

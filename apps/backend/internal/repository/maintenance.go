@@ -19,11 +19,14 @@ func NewMaintenanceRepository(db *database.Database) *MaintenanceRepository {
 	return &MaintenanceRepository{db: db}
 }
 
-func (r *MaintenanceRepository) MaintainEventPartitions(ctx context.Context, retention time.Duration) error {
-	_, err := r.db.Pool.Exec(ctx, `SELECT maintain_event_partitions($1, $2)`,
-		partitionDaysAhead, int(retention/(24*time.Hour)))
-	if err != nil {
-		return fmt.Errorf("maintain event partitions: %w", err)
+// MaintainPartitions creates the coming days' partitions and drops the expired ones.
+func (r *MaintenanceRepository) MaintainPartitions(ctx context.Context, events, checkpoints time.Duration) error {
+	for table, retention := range map[string]time.Duration{"execution_events": events, "checkpoints": checkpoints} {
+		_, err := r.db.Pool.Exec(ctx, `SELECT maintain_partitions($1, $2, $3)`,
+			table, partitionDaysAhead, int(retention/(24*time.Hour)))
+		if err != nil {
+			return fmt.Errorf("maintain partitions of %s: %w", table, err)
+		}
 	}
 	return nil
 }

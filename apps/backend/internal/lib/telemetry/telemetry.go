@@ -50,6 +50,13 @@ type Metrics struct {
 	OutboxErrors      prometheus.Counter
 	OutboxOldestAge   prometheus.Gauge
 	SchedulerLastRun  *prometheus.GaugeVec
+	QueueDelay        prometheus.Histogram
+	StepDuration      *prometheus.HistogramVec
+	RunsFinished      *prometheus.CounterVec
+	RunsHeld          prometheus.Gauge
+	Recoveries        *prometheus.CounterVec
+	FencingRejections prometheus.Counter
+	Redispatched      prometheus.Counter
 }
 
 func NewMetrics() *Metrics {
@@ -78,11 +85,35 @@ func NewMetrics() *Metrics {
 		SchedulerLastRun: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Namespace: ns, Name: "scheduler_last_success_timestamp_seconds", Help: "When each scheduler job last succeeded.",
 		}, []string{"job"}),
+		QueueDelay: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Namespace: ns, Name: "queue_delay_seconds", Help: "Time from being queued to being claimed.",
+			Buckets: []float64{.05, .1, .25, .5, 1, 2.5, 5, 10, 30, 60, 300},
+		}),
+		StepDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Namespace: ns, Name: "step_duration_seconds", Help: "Duration of one step, with its commit.",
+			Buckets: []float64{.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10, 30, 60},
+		}, []string{"kind", "result"}),
+		RunsFinished: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: ns, Name: "runs_finished_total", Help: "Runs ended by a worker, by final state.",
+		}, []string{"state"}),
+		RunsHeld: prometheus.NewGauge(prometheus.GaugeOpts{
+			Namespace: ns, Name: "runs_held", Help: "Runs this worker holds now.",
+		}),
+		Recoveries: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: ns, Name: "recoveries_total", Help: "Runs taken from silent workers, by new state.",
+		}, []string{"state"}),
+		FencingRejections: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: ns, Name: "fencing_rejections_total", Help: "Commits rejected because the lease was lost.",
+		}),
+		Redispatched: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: ns, Name: "redispatched_total", Help: "Queued runs whose message was sent again.",
+		}),
 	}
 	m.Registry.MustRegister(
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 		m.HTTPDuration, m.RateLimited, m.RateLimitFallback,
 		m.OutboxPublished, m.OutboxErrors, m.OutboxOldestAge, m.SchedulerLastRun,
+		m.QueueDelay, m.StepDuration, m.RunsFinished, m.RunsHeld, m.Recoveries, m.FencingRejections, m.Redispatched,
 	)
 	return m
 }

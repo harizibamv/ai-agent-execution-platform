@@ -54,10 +54,27 @@ type Execution struct {
 	Traceparent  string
 	CreatedAt    time.Time
 	UpdatedAt    time.Time
+
+	Steps           int
+	Failures        int // failed steps in a row
+	CancelRequested bool
+	PauseRequested  bool
+	Result          json.RawMessage
+	ErrorCode       string
+	FinishedAt      *time.Time
 }
 
 const (
-	EventExecutionQueued = "execution.queued"
+	EventExecutionQueued    = "execution.queued"
+	EventExecutionStarted   = "execution.started"
+	EventExecutionRecovered = "execution.recovered"
+	EventExecutionPaused    = "execution.paused"
+	EventExecutionCompleted = "execution.completed"
+	EventExecutionFailed    = "execution.failed"
+	EventExecutionCancelled = "execution.cancelled"
+	EventExecutionTimedOut  = "execution.timed_out"
+	EventStepCompleted      = "step.completed"
+	EventStepFailed         = "step.failed"
 
 	OutboxDispatch = "execution.dispatch"
 )

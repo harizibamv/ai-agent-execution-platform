@@ -24,12 +24,15 @@ const idempotencyKeyLifetime = 7 * 24 * time.Hour
 
 type ExecutionService struct {
 	executions *repository.ExecutionRepository
+	control    *repository.ControlRepository
 	clock      clock.Clock
 	ids        idgen.Generator
 }
 
-func NewExecutionService(executions *repository.ExecutionRepository, clk clock.Clock, ids idgen.Generator) *ExecutionService {
-	return &ExecutionService{executions: executions, clock: clk, ids: ids}
+func NewExecutionService(
+	executions *repository.ExecutionRepository, control *repository.ControlRepository, clk clock.Clock, ids idgen.Generator,
+) *ExecutionService {
+	return &ExecutionService{executions: executions, control: control, clock: clk, ids: ids}
 }
 
 // LimitOverrides holds the limits a client asked for. Nil means the default.
@@ -137,4 +140,35 @@ func (s *ExecutionService) List(
 		return list, uuid.Nil, nil
 	}
 	return list[:limit], list[limit-1].ID, nil
+}
+
+// Cancel ends a run that no worker holds. Otherwise the worker ends it after its current step.
+func (s *ExecutionService) Cancel(ctx context.Context, who auth.Identity, id uuid.UUID) (*model.Execution, error) {
+	if who.Role != auth.RoleCustomer && who.Role != auth.RoleOperator {
+		return nil, errs.Forbidden()
+	}
+	return controlled(s.control.Cancel(ctx, who.TenantID, visibleUser(who), id))
+}
+
+// Pause asks the worker to stop after its current step. A queued run is paused when it is claimed.
+func (s *ExecutionService) Pause(ctx context.Context, who auth.Identity, id uuid.UUID) (*model.Execution, error) {
+	if who.Role != auth.RoleOperator {
+		return nil, errs.Forbidden()
+	}
+	return controlled(s.control.Pause(ctx, who.TenantID, id))
+}
+
+// Resume queues a paused run again, or withdraws a pause that has not taken effect.
+func (s *ExecutionService) Resume(ctx context.Context, who auth.Identity, id uuid.UUID) (*model.Execution, error) {
+	if who.Role != auth.RoleOperator {
+		return nil, errs.Forbidden()
+	}
+	return controlled(s.control.Resume(ctx, who.TenantID, id))
+}
+
+func controlled(run *model.Execution, err error) (*model.Execution, error) {
+	if errors.Is(err, repository.ErrInvalidTransition) {
+		return nil, errs.WithCode(http.StatusConflict, errs.CodeInvalidState, "The run's state does not allow this")
+	}
+	return run, err
 }

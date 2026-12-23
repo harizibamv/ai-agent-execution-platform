@@ -24,6 +24,7 @@ type Scheduler struct {
 	cfg         config.SchedulerConfig
 	outbox      *repository.OutboxRepository
 	maintenance *repository.MaintenanceRepository
+	recovery    *repository.RecoveryRepository
 	publisher   OutboxPublisher
 	clock       clock.Clock
 	metrics     *telemetry.Metrics
@@ -32,9 +33,9 @@ type Scheduler struct {
 
 func NewScheduler(
 	cfg config.SchedulerConfig, outbox *repository.OutboxRepository, maintenance *repository.MaintenanceRepository,
-	publisher OutboxPublisher, clk clock.Clock, metrics *telemetry.Metrics, log *zerolog.Logger,
+	recovery *repository.RecoveryRepository, publisher OutboxPublisher, clk clock.Clock, metrics *telemetry.Metrics, log *zerolog.Logger,
 ) *Scheduler {
-	return &Scheduler{cfg: cfg, outbox: outbox, maintenance: maintenance, publisher: publisher, clock: clk, metrics: metrics, log: log}
+	return &Scheduler{cfg: cfg, outbox: outbox, maintenance: maintenance, recovery: recovery, publisher: publisher, clock: clk, metrics: metrics, log: log}
 }
 
 const (
@@ -43,6 +44,7 @@ const (
 	outboxAgeInterval   = 5 * time.Second
 	maintenanceInterval = time.Hour
 	expiredKeysPerRun   = 10_000
+	recoveryBatch       = 200
 )
 
 // Run blocks until ctx is cancelled and the current jobs have finished.
@@ -50,6 +52,9 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	g, ctx := errgroup.WithContext(ctx)
 	g.Go(func() error { return s.loop(ctx, "outbox", s.cfg.OutboxPollInterval, s.RelayOnce) })
 	g.Go(func() error { return s.loop(ctx, "outbox_age", outboxAgeInterval, s.measureOutbox) })
+	g.Go(func() error { return s.loop(ctx, "recovery", s.cfg.RecoveryInterval, s.recoverExpired) })
+	g.Go(func() error { return s.loop(ctx, "redispatch", s.cfg.RecoveryInterval, s.redispatch) })
+	g.Go(func() error { return s.loop(ctx, "stop_parked", s.cfg.RecoveryInterval, s.stopParked) })
 	g.Go(func() error { return s.loop(ctx, "maintenance", maintenanceInterval, s.maintain) })
 	return g.Wait()
 }
@@ -118,9 +123,31 @@ func (s *Scheduler) measureOutbox(ctx context.Context) (bool, error) {
 }
 
 func (s *Scheduler) maintain(ctx context.Context) (bool, error) {
-	if err := s.maintenance.MaintainEventPartitions(ctx, s.cfg.EventRetention); err != nil {
+	if err := s.maintenance.MaintainPartitions(ctx, s.cfg.EventRetention, s.cfg.CheckpointRetention); err != nil {
 		return false, err
 	}
 	deleted, err := s.maintenance.DeleteExpiredKeys(ctx, s.clock.Now(), expiredKeysPerRun)
 	return deleted == expiredKeysPerRun, err
+}
+
+// recoverExpired takes runs away from workers that stopped renewing their leases.
+func (s *Scheduler) recoverExpired(ctx context.Context) (bool, error) {
+	recovered, err := s.recovery.RecoverExpired(ctx, recoveryBatch)
+	for _, r := range recovered {
+		s.metrics.Recoveries.WithLabelValues(string(r.State)).Inc()
+		s.log.Warn().Str("tenant_id", r.TenantID).Stringer("execution_id", r.ExecutionID).
+			Str("state", string(r.State)).Int("recoveries", r.Recoveries).Msg("run recovered from a silent worker")
+	}
+	return len(recovered) == recoveryBatch, err
+}
+
+func (s *Scheduler) redispatch(ctx context.Context) (bool, error) {
+	n, err := s.recovery.Redispatch(ctx, recoveryBatch)
+	s.metrics.Redispatched.Add(float64(n))
+	return n == recoveryBatch, err
+}
+
+func (s *Scheduler) stopParked(ctx context.Context) (bool, error) {
+	n, err := s.recovery.StopParked(ctx, s.clock.Now().Add(-s.cfg.MaxRunAge), recoveryBatch)
+	return n == recoveryBatch, err
 }

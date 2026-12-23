@@ -2,7 +2,6 @@ package repository
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -43,10 +42,20 @@ type SubmitParams struct {
 const executionColumns = `id, tenant_id, user_id, user_role, agent, state, version, input, limits,
 	last_event_seq, traceparent, created_at, updated_at`
 
+// Columns that are only set after submission.
+const progressColumns = `, steps, failures, cancel_requested, pause_requested, result, error_code, finished_at`
+
+func executionFields(e *model.Execution) []any {
+	return []any{
+		&e.ID, &e.TenantID, &e.UserID, &e.UserRole, &e.Agent, &e.State, &e.Version, &e.Input, &e.Limits,
+		&e.LastEventSeq, &e.Traceparent, &e.CreatedAt, &e.UpdatedAt,
+		&e.Steps, &e.Failures, &e.CancelRequested, &e.PauseRequested, &e.Result, &e.ErrorCode, &e.FinishedAt,
+	}
+}
+
 func scanExecution(row pgx.CollectableRow) (*model.Execution, error) {
 	var e model.Execution
-	err := row.Scan(&e.ID, &e.TenantID, &e.UserID, &e.UserRole, &e.Agent, &e.State, &e.Version, &e.Input, &e.Limits,
-		&e.LastEventSeq, &e.Traceparent, &e.CreatedAt, &e.UpdatedAt)
+	err := row.Scan(executionFields(&e)...)
 	return &e, err
 }
 
@@ -113,20 +122,18 @@ func replay(ctx context.Context, tx pgx.Tx, p *SubmitParams) (*model.Execution, 
 func insertExecution(ctx context.Context, tx pgx.Tx, p *SubmitParams) error {
 	e := &p.Execution
 	e.LastEventSeq = 1
-	payload, err := json.Marshal(model.DispatchPayload{TenantID: e.TenantID, ExecutionID: e.ID})
-	if err != nil {
-		return fmt.Errorf("encode dispatch: %w", err)
-	}
 	batch := &pgx.Batch{}
-	batch.Queue(`INSERT INTO executions (`+executionColumns+`)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+	batch.Queue(`INSERT INTO executions (`+executionColumns+`, queued_at, redispatch_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $13, $14)`,
 		e.ID, e.TenantID, e.UserID, e.UserRole, e.Agent, e.State, e.Version, e.Input, e.Limits,
-		e.LastEventSeq, e.Traceparent, e.CreatedAt, e.UpdatedAt)
-	batch.Queue(`INSERT INTO execution_events (tenant_id, execution_id, seq, type, created_at) VALUES ($1, $2, $3, $4, $5)`,
-		e.TenantID, e.ID, e.LastEventSeq, model.EventExecutionQueued, e.CreatedAt)
-	batch.Queue(`INSERT INTO outbox (id, tenant_id, kind, payload, available_at) VALUES ($1, $2, $3, $4, $5)`,
-		p.OutboxID, e.TenantID, model.OutboxDispatch, payload, e.CreatedAt)
-	if err = tx.SendBatch(ctx, batch).Close(); err != nil {
+		e.LastEventSeq, e.Traceparent, e.CreatedAt, e.UpdatedAt, e.CreatedAt.Add(redispatchAfter))
+	if err := queueEvents(batch, e, []model.NewEvent{{Type: model.EventExecutionQueued}}, 1, e.CreatedAt); err != nil {
+		return err
+	}
+	if err := queueDispatch(batch, e.TenantID, e.ID, p.OutboxID, e.CreatedAt); err != nil {
+		return err
+	}
+	if err := tx.SendBatch(ctx, batch).Close(); err != nil {
 		return fmt.Errorf("store execution: %w", err)
 	}
 	return nil
@@ -143,7 +150,7 @@ func (r *ExecutionRepository) Get(ctx context.Context, tenantID, userID string, 
 }
 
 func getExecution(ctx context.Context, tx pgx.Tx, tenantID, userID string, id uuid.UUID) (*model.Execution, error) {
-	rows, err := tx.Query(ctx, `SELECT `+executionColumns+` FROM executions
+	rows, err := tx.Query(ctx, `SELECT `+executionColumns+progressColumns+` FROM executions
 		WHERE tenant_id = $1 AND id = $2 AND ($3 = '' OR user_id = $3)`, tenantID, id, userID)
 	if err != nil {
 		return nil, fmt.Errorf("get execution: %w", err)
@@ -165,7 +172,7 @@ type ListParams struct {
 
 // List returns runs from newest to oldest.
 func (r *ExecutionRepository) List(ctx context.Context, p ListParams) ([]*model.Execution, error) {
-	query := `SELECT ` + executionColumns + ` FROM executions WHERE tenant_id = $1`
+	query := `SELECT ` + executionColumns + progressColumns + ` FROM executions WHERE tenant_id = $1`
 	args := []any{p.TenantID}
 	add := func(condition string, value any) {
 		args = append(args, value)

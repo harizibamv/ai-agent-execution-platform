@@ -312,3 +312,49 @@ func TestHealthSeparatesLivenessFromReadiness(t *testing.T) {
 	assert.Equal(t, http.StatusServiceUnavailable, a.call(alice, http.MethodGet, "/readyz", "", "").status)
 	assert.Equal(t, http.StatusOK, a.call(alice, http.MethodGet, "/healthz", "", "").status, "a dead database does not make the process unhealthy")
 }
+
+func (a *api) state(id string) string {
+	a.t.Helper()
+	return a.call(agentA, http.MethodGet, "/api/v1/executions/"+id, "", "").body["state"].(string)
+}
+
+func TestCancelPauseAndResume(t *testing.T) {
+	t.Parallel()
+	a := newAPI(t, apptest.NewRedis(t))
+	operatorA := auth.Identity{TenantID: apptest.TenantA, UserID: "op", Role: auth.RoleOperator}
+	do := func(who auth.Identity, id, action string) reply {
+		return a.call(who, http.MethodPost, "/api/v1/executions/"+id+"/"+action, "", "")
+	}
+	id := a.submit(alice, "k1", "late").body["execution_id"].(string)
+
+	for _, action := range []string{"cancel", "pause", "resume"} {
+		assert.Equal(t, http.StatusNotFound, do(operator, id, action).status, "R7: other tenant's operator, %s", action)
+	}
+	assert.Equal(t, http.StatusNotFound, do(amir, id, "cancel").status, "another customer")
+	assert.Equal(t, http.StatusForbidden, do(alice, id, "pause").status)
+	assert.Equal(t, http.StatusForbidden, do(agentA, id, "cancel").status)
+	assert.Equal(t, http.StatusConflict, do(operatorA, id, "resume").status, "it is not paused")
+
+	paused := do(operatorA, id, "pause")
+	assert.Equal(t, http.StatusAccepted, paused.status, paused.raw)
+	assert.Equal(t, true, paused.body["pause_requested"], "a worker pauses it when it is claimed")
+	assert.Equal(t, http.StatusAccepted, do(operatorA, id, "resume").status, "withdraws the request")
+
+	a.db.Exec(t, "UPDATE executions SET state = 'RUNNING' WHERE id = $1", id)
+	a.db.Exec(t, "UPDATE executions SET state = 'PAUSED' WHERE id = $1", id)
+	a.db.Exec(t, "DELETE FROM outbox")
+	assert.Equal(t, http.StatusAccepted, do(operatorA, id, "resume").status)
+	assert.Equal(t, "QUEUED", a.state(id))
+	assert.Equal(t, 1, a.count("outbox"))
+
+	a.db.Exec(t, "UPDATE executions SET state = 'RUNNING' WHERE id = $1", id)
+	running := do(alice, id, "cancel")
+	assert.Equal(t, http.StatusAccepted, running.status, running.raw)
+	assert.Equal(t, "RUNNING", running.body["state"], "the worker finishes its step first")
+	assert.Equal(t, true, running.body["cancel_requested"])
+
+	other := a.submit(alice, "k2", "late").body["execution_id"].(string)
+	assert.Equal(t, "CANCELLED", do(alice, other, "cancel").body["state"], "nobody holds it, so it ends at once")
+	assert.Equal(t, http.StatusAccepted, do(alice, other, "cancel").status, "repeating a cancel is harmless")
+	assert.Equal(t, http.StatusConflict, do(operatorA, other, "pause").status)
+}

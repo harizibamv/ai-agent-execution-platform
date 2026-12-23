@@ -41,7 +41,7 @@ First use case: a customer reports a late order or a missing item. The agent rea
 
 | Component | Calculation | Result |
 |---|---|---|
-| Row writes | 300 steps/s × about 5 rows (run, step, checkpoint, event, outbox) | about 1,500/s, plus submissions |
+| Row writes | 300 steps/s × about 5 rows (run, step, checkpoint, events) | about 1,500/s, plus submissions |
 | Lease renewals | 2,000 runs ÷ 5 s, batched into one statement per worker | 400 row updates/s in 2 statements/s for 10 workers |
 | Busy DB connections | 350 transactions/s × about 10 ms | about 4; pools are sized for tail latency, not the average |
 | Worker processes | 2,000 runs ÷ 200 concurrent runs each | 10, plus 2 or 3 spare. Runs mostly wait on I/O. **200 per process must be verified by the load test.** |
@@ -189,11 +189,11 @@ WHERE id = $id AND tenant_id = $tenant
   AND lease_expires_at > clock_timestamp()
 ```
 
-Zero rows means the worker lost the run: roll back, cancel its context, write nothing. The row lock is held until commit, so the reaper cannot take the run between the check and the commit. The step, checkpoint, event and outbox rows follow in the same transaction. The per-step outbox row carries the event notification; dispatch rows are written only when a run needs a worker.
+Zero rows means the worker lost the run: roll back, cancel its context, write nothing. The row lock is held until commit, so the reaper cannot take the run between the check and the commit. The step, checkpoint, event and outbox rows follow in the same transaction. Outbox rows are written only when a run needs a worker; event notifications go to Redis after the commit, because losing one only delays a stream.
 
 **Renewal.** Every 5 s each worker renews all its leases in one statement, which also requires `lease_expires_at > clock_timestamp()`. An expired lease is never revived.
 
-**Reaper.** Every 2 s the scheduler moves runs with expired leases to QUEUED and writes an outbox row. It also re-sends runs that have been QUEUED for more than 10 s without being claimed, which repairs a lost Redis. After 5 recoveries without a new checkpoint, the run becomes FAILED with `RECOVERY_EXHAUSTED`.
+**Reaper.** Every 2 s the scheduler moves runs with expired leases to QUEUED and writes an outbox row. It also re-sends runs that have been QUEUED for more than 10 s without being claimed, which repairs a lost Redis; the wait doubles after each attempt. After 5 recoveries without a new checkpoint, the run becomes FAILED with `RECOVERY_EXHAUSTED`.
 
 **Why Asynq's own recovery is not enough.** Asynq recovers a dead worker's task only once its lease has been expired for a further 30 seconds, so it misses the 30-second target. Asynq redelivery is therefore just a harmless duplicate. For the same reason the Asynq task ID is the **outbox row ID, never the execution ID**: a dead worker's task keeps its ID reserved, and reusing it would silently drop the recovery message.
 

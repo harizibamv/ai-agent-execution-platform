@@ -99,6 +99,7 @@ func serve(ctx context.Context, cfg *config.Config, mode string) (err error) {
 	case "scheduler":
 		components = append(components, service.NewScheduler(cfg.Scheduler,
 			repository.NewOutboxRepository(srv.DB), repository.NewMaintenanceRepository(srv.DB),
+			repository.NewRecoveryRepository(srv.DB, clock.System{}, idgen.V7{}),
 			job.NewPublisher(srv.Redis), clock.System{}, srv.Metrics, &log).Run)
 	}
 	log.Info().Msg("started")

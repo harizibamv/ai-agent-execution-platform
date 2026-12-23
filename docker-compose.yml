@@ -1,0 +1,81 @@
+name: ai-agent-execution-platform
+
+# Local development only: the passwords here protect nothing. Host ports stay within 18000-18099.
+x-app: &app
+  image: ai-agent-execution-platform:local
+  restart: unless-stopped
+  mem_limit: 256m
+  stop_grace_period: 35s
+
+x-env: &env
+  AGENTPLATFORM_PRIMARY__ENV: local
+  AGENTPLATFORM_DATABASE__HOST: postgres
+  AGENTPLATFORM_DATABASE__NAME: agentplatform
+  AGENTPLATFORM_DATABASE__SSL_MODE: disable
+  AGENTPLATFORM_REDIS__ADDRESS: redis:6379
+  AGENTPLATFORM_AUTH__PROVIDER: local
+  AGENTPLATFORM_AUTH__LOCAL_SECRET: local-development-secret-not-for-production
+
+services:
+  postgres:
+    image: postgres:16.11-alpine
+    mem_limit: 1g
+    environment: { POSTGRES_PASSWORD: local-owner, POSTGRES_DB: agentplatform }
+    command: postgres -c shared_buffers=256MB -c max_connections=100
+    ports: ['127.0.0.1:18010:5432']
+    volumes: ['postgres:/var/lib/postgresql/data']
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, postgres, -d, agentplatform]
+      interval: 2s
+      retries: 30
+
+  redis:
+    image: redis:7.4.8-alpine
+    mem_limit: 256m
+    # Queue data must never be evicted, so Redis refuses writes when it is full.
+    command: redis-server --save "" --maxmemory 200mb --maxmemory-policy noeviction
+    ports: ['127.0.0.1:18011:6379']
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 2s
+      retries: 30
+
+  migrate:
+    <<: *app
+    build: apps/backend
+    restart: 'no'
+    command: [migrate, -seed-dev, demo]
+    environment:
+      <<: *env
+      AGENTPLATFORM_DATABASE__USER: postgres
+      AGENTPLATFORM_DATABASE__PASSWORD: local-owner
+      AGENTPLATFORM_DATABASE__APP_PASSWORD: local-app
+      AGENTPLATFORM_DATABASE__SYSTEM_PASSWORD: local-system
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  api:
+    <<: *app
+    command: [api]
+    environment:
+      <<: *env
+      AGENTPLATFORM_DATABASE__USER: agentplatform_app
+      AGENTPLATFORM_DATABASE__PASSWORD: local-app
+    ports: ['127.0.0.1:18000:18000', '127.0.0.1:18001:18001']
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  scheduler:
+    <<: *app
+    mem_limit: 128m
+    command: [scheduler]
+    environment:
+      <<: *env
+      AGENTPLATFORM_DATABASE__USER: agentplatform_system
+      AGENTPLATFORM_DATABASE__PASSWORD: local-system
+    ports: ['127.0.0.1:18002:18001']
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+volumes:
+  postgres:

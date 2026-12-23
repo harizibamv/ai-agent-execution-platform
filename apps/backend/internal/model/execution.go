@@ -1,0 +1,84 @@
+package model
+
+import (
+	"encoding/json"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+type State string
+
+const (
+	StateCreated            State = "CREATED"
+	StateQueued             State = "QUEUED"
+	StateRunning            State = "RUNNING"
+	StateWaitingForTool     State = "WAITING_FOR_TOOL"
+	StateWaitingForApproval State = "WAITING_FOR_APPROVAL"
+	StatePaused             State = "PAUSED"
+	StateCompleted          State = "COMPLETED"
+	StateFailed             State = "FAILED"
+	StateCancelled          State = "CANCELLED"
+	StateTimedOut           State = "TIMED_OUT"
+)
+
+// Input is untrusted customer text plus the order it is about.
+type Input struct {
+	OrderID string `json:"order_id"`
+	Message string `json:"message"`
+}
+
+// Limits bound one run. A client can lower them, never raise them.
+type Limits struct {
+	MaxSteps         int   `json:"max_steps"`
+	MaxTokens        int64 `json:"max_tokens"`
+	MaxCostNanoUSD   int64 `json:"max_cost_nano_usd"`
+	MaxActiveSeconds int   `json:"max_active_seconds"`
+}
+
+func DefaultLimits() Limits {
+	return Limits{MaxSteps: 15, MaxTokens: 60_000, MaxCostNanoUSD: 500_000_000, MaxActiveSeconds: 300}
+}
+
+type Execution struct {
+	ID           uuid.UUID
+	TenantID     string
+	UserID       string
+	UserRole     string
+	Agent        string
+	State        State
+	Version      int64
+	Input        Input
+	Limits       Limits
+	LastEventSeq int64
+	Traceparent  string
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
+}
+
+const (
+	EventExecutionQueued = "execution.queued"
+
+	OutboxDispatch = "execution.dispatch"
+)
+
+type Event struct {
+	Seq  int64           `json:"seq"`
+	Type string          `json:"type"`
+	Data json.RawMessage `json:"data"`
+	At   time.Time       `json:"at"`
+}
+
+// OutboxMessage is work recorded in the same transaction as the change that caused it.
+type OutboxMessage struct {
+	ID       uuid.UUID
+	TenantID string
+	Kind     string
+	Payload  json.RawMessage
+}
+
+// DispatchPayload tells a worker that a run is ready. The database, not the message, holds the truth.
+type DispatchPayload struct {
+	TenantID    string    `json:"tenant_id"`
+	ExecutionID uuid.UUID `json:"execution_id"`
+}

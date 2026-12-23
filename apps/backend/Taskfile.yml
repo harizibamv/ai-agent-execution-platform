@@ -1,0 +1,55 @@
+version: '3'
+
+# Run with: go tool -modfile=tools/go.mod task <name>
+# Heavy tasks limit parallel compilation, because this project is developed on a laptop with 16 GB.
+env:
+  GOFLAGS: '-p=3'
+  GOMEMLIMIT: 1500MiB
+
+vars:
+  TOOL: go tool -modfile=tools/go.mod
+  WITH_STORES: go run -tags integration ./internal/testing/run
+
+tasks:
+  default:
+    cmds: [task --list]
+    silent: true
+
+  check:
+    desc: every check of a milestone
+    cmds:
+      - task: fmt:check
+      - task: lint
+      - task: build
+      - task: test
+      - task: test:race
+      - task: vuln
+
+  fmt:
+    desc: format the code
+    cmds: ['{{.TOOL}} golangci-lint fmt ./...']
+  fmt:check:
+    desc: fail if any file is not formatted
+    cmds: ['{{.TOOL}} golangci-lint fmt --diff ./...']
+  lint:
+    desc: go vet and golangci-lint
+    cmds:
+      - go vet -tags integration ./...
+      - '{{.TOOL}} golangci-lint run ./...'
+  build:
+    desc: compile everything
+    cmds: [go build ./...]
+  vuln:
+    desc: known vulnerabilities in the code that is really called
+    cmds: ['{{.TOOL}} govulncheck ./...']
+
+  test:unit:
+    desc: tests that need no containers
+    cmds: [go test -count=1 ./...]
+  test:
+    desc: unit and integration tests on real PostgreSQL and Redis (needs Docker)
+    cmds: ['{{.WITH_STORES}} go test -tags integration -count=1 -parallel 4 -timeout 5m ./...']
+  test:race:
+    desc: the same tests with the race detector (needs a C compiler)
+    env: { CGO_ENABLED: '1' }
+    cmds: ['{{.WITH_STORES}} go test -race -tags integration -count=1 -parallel 4 -timeout 8m ./...']

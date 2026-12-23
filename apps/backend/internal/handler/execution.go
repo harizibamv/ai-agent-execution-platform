@@ -1,0 +1,156 @@
+package handler
+
+import (
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/labstack/echo/v4"
+
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/errs"
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/middleware"
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/model"
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/service"
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/validation"
+)
+
+const (
+	HeaderIdempotencyKey      = "Idempotency-Key"
+	HeaderIdempotencyReplayed = "Idempotent-Replayed"
+	defaultPageSize           = 20
+)
+
+var idempotencyKeyPattern = regexp.MustCompile(`^[\x21-\x7E]{1,128}$`)
+
+type ExecutionHandler struct {
+	executions *service.ExecutionService
+}
+
+func NewExecutionHandler(executions *service.ExecutionService) *ExecutionHandler {
+	return &ExecutionHandler{executions: executions}
+}
+
+type submitRequest struct {
+	Agent string `json:"agent" validate:"required,oneof=support-resolution"`
+	Input struct {
+		OrderID string `json:"order_id" validate:"required,max=64"`
+		Message string `json:"message" validate:"required,max=2000"`
+	} `json:"input" validate:"required"`
+	Limits struct {
+		MaxSteps         *int   `json:"max_steps" validate:"omitempty,min=1"`
+		MaxTokens        *int64 `json:"max_tokens" validate:"omitempty,min=1"`
+		MaxActiveSeconds *int   `json:"max_active_seconds" validate:"omitempty,min=1"`
+	} `json:"limits"`
+}
+
+func (r *submitRequest) Validate() error {
+	r.Input.OrderID = strings.TrimSpace(r.Input.OrderID)
+	r.Input.Message = strings.TrimSpace(r.Input.Message)
+	return validation.Struct(r)
+}
+
+type submitResponse struct {
+	ExecutionID uuid.UUID   `json:"execution_id"`
+	State       model.State `json:"state"`
+}
+
+func (h *ExecutionHandler) Submit(c echo.Context, req *submitRequest) (*submitResponse, error) {
+	key := c.Request().Header.Get(HeaderIdempotencyKey)
+	if !idempotencyKeyPattern.MatchString(key) {
+		return nil, errs.BadRequest("Validation failed", errs.FieldError{
+			Field: HeaderIdempotencyKey, Error: "is required and must have 1 to 128 visible ASCII characters",
+		})
+	}
+	run, replayed, err := h.executions.Submit(c.Request().Context(), middleware.Identity(c), service.SubmitRequest{
+		Agent:          req.Agent,
+		Input:          model.Input{OrderID: req.Input.OrderID, Message: req.Input.Message},
+		Limits:         service.LimitOverrides(req.Limits),
+		IdempotencyKey: key,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if replayed {
+		c.Response().Header().Set(HeaderIdempotencyReplayed, "true")
+	}
+	middleware.Logger(c).Info().Stringer("execution_id", run.ID).Bool("replayed", replayed).Msg("execution submitted")
+	return &submitResponse{ExecutionID: run.ID, State: run.State}, nil
+}
+
+type executionResponse struct {
+	ExecutionID uuid.UUID    `json:"execution_id"`
+	Agent       string       `json:"agent"`
+	State       model.State  `json:"state"`
+	Version     int64        `json:"version"`
+	OrderID     string       `json:"order_id"`
+	Limits      model.Limits `json:"limits"`
+	CreatedAt   time.Time    `json:"created_at"`
+	UpdatedAt   time.Time    `json:"updated_at"`
+}
+
+func toResponse(e *model.Execution) *executionResponse {
+	return &executionResponse{
+		ExecutionID: e.ID, Agent: e.Agent, State: e.State, Version: e.Version, OrderID: e.Input.OrderID,
+		Limits: e.Limits, CreatedAt: e.CreatedAt.UTC(), UpdatedAt: e.UpdatedAt.UTC(),
+	}
+}
+
+type getRequest struct {
+	ID string `json:"-" param:"id" validate:"required,uuid"`
+}
+
+func (r *getRequest) Validate() error { return validation.Struct(r) }
+
+func (h *ExecutionHandler) Get(c echo.Context, req *getRequest) (*executionResponse, error) {
+	id, err := uuid.Parse(req.ID)
+	if err != nil {
+		return nil, errs.NotFound()
+	}
+	run, err := h.executions.Get(c.Request().Context(), middleware.Identity(c), id)
+	if err != nil {
+		return nil, err
+	}
+	return toResponse(run), nil
+}
+
+type listRequest struct {
+	State string `json:"-" query:"state" validate:"omitempty,oneof=CREATED QUEUED RUNNING WAITING_FOR_TOOL WAITING_FOR_APPROVAL PAUSED COMPLETED FAILED CANCELLED TIMED_OUT"`
+	// Cursor is the next_cursor of the previous page.
+	Cursor string `json:"-" query:"cursor" validate:"omitempty,uuid"`
+	Limit  int    `json:"-" query:"limit" validate:"min=1,max=100"`
+}
+
+func (r *listRequest) Validate() error {
+	if r.Limit == 0 {
+		r.Limit = defaultPageSize
+	}
+	return validation.Struct(r)
+}
+
+type listResponse struct {
+	Data       []*executionResponse `json:"data"`
+	NextCursor string               `json:"next_cursor,omitempty"`
+}
+
+func (h *ExecutionHandler) List(c echo.Context, req *listRequest) (*listResponse, error) {
+	var before uuid.UUID
+	if req.Cursor != "" {
+		var err error
+		if before, err = uuid.Parse(req.Cursor); err != nil {
+			return nil, errs.BadRequest("Validation failed", errs.FieldError{Field: "cursor", Error: "is invalid"})
+		}
+	}
+	list, next, err := h.executions.List(c.Request().Context(), middleware.Identity(c), model.State(req.State), before, req.Limit)
+	if err != nil {
+		return nil, err
+	}
+	res := &listResponse{Data: make([]*executionResponse, 0, len(list))}
+	for _, e := range list {
+		res.Data = append(res.Data, toResponse(e))
+	}
+	if next != uuid.Nil {
+		res.NextCursor = next.String()
+	}
+	return res, nil
+}

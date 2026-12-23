@@ -1,0 +1,6 @@
+tools
+.env*
+**/*_test.go
+internal/testing
+*.exe
+bin

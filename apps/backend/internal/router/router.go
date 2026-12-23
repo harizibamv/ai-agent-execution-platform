@@ -1,0 +1,81 @@
+package router
+
+import (
+	"net/http"
+
+	"github.com/labstack/echo/v4"
+	echomw "github.com/labstack/echo/v4/middleware"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/handler"
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/auth"
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/clock"
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/idgen"
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/ratelimit"
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/middleware"
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/repository"
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/server"
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/service"
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/validation"
+)
+
+func base(s *server.Server) *echo.Echo {
+	e := echo.New()
+	e.HideBanner, e.HidePort = true, true
+	e.JSONSerializer = validation.StrictJSON{}
+	e.HTTPErrorHandler = middleware.ErrorHandler
+	e.Use(middleware.Observe(s.Logger, s.Metrics))
+	return e
+}
+
+// NewAPI builds the public API.
+func NewAPI(s *server.Server, verifier auth.Verifier, clk clock.Clock, ids idgen.Generator) *echo.Echo {
+	executions := handler.NewExecutionHandler(
+		service.NewExecutionService(repository.NewExecutionRepository(s.DB), clk, ids))
+	system := handler.NewSystemHandler(s)
+
+	e := base(s)
+	e.Use(
+		echomw.Secure(),
+		echomw.CORSWithConfig(echomw.CORSConfig{
+			AllowOrigins: s.Config.Server.CORSAllowedOrigins,
+			AllowHeaders: []string{echo.HeaderAuthorization, echo.HeaderContentType, handler.HeaderIdempotencyKey},
+			// Without configured origins, no other site may call the API from a browser.
+			Skipper: func(echo.Context) bool { return len(s.Config.Server.CORSAllowedOrigins) == 0 },
+		}),
+		limitBody(s.Config.Server.MaxBodyBytes),
+	)
+	e.GET("/healthz", system.Live)
+	e.GET("/readyz", system.Ready)
+	e.GET("/docs", system.Docs)
+	e.GET("/openapi.json", system.OpenAPI)
+
+	v1 := e.Group("/api/v1",
+		middleware.Timeout(s.Config.Server.RequestTimeout),
+		middleware.Authenticate(verifier),
+		middleware.RateLimit(ratelimit.New(s.Redis, s.Config.RateLimit), s.Metrics),
+	)
+	v1.POST("/executions", handler.Handle(http.StatusAccepted, executions.Submit))
+	v1.GET("/executions", handler.Handle(http.StatusOK, executions.List))
+	v1.GET("/executions/:id", handler.Handle(http.StatusOK, executions.Get))
+	return e
+}
+
+// NewInternal builds the metrics and health endpoints, which must not be exposed publicly.
+func NewInternal(s *server.Server) *echo.Echo {
+	system := handler.NewSystemHandler(s)
+	e := base(s)
+	e.GET("/healthz", system.Live)
+	e.GET("/readyz", system.Ready)
+	e.GET("/metrics", echo.WrapHandler(promhttp.HandlerFor(s.Metrics.Registry, promhttp.HandlerOpts{})))
+	return e
+}
+
+func limitBody(maxBytes int64) echo.MiddlewareFunc {
+	return func(next echo.HandlerFunc) echo.HandlerFunc {
+		return func(c echo.Context) error {
+			c.Request().Body = http.MaxBytesReader(c.Response(), c.Request().Body, maxBytes)
+			return next(c)
+		}
+	}
+}

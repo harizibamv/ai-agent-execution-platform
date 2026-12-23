@@ -1,0 +1,10 @@
+# Third-party diagrams, credited in the README, not redistributed
+docs/architecture/*.jpg
+
+.env
+.env.local
+bin/
+tmp/
+*.exe
+*.test
+coverage.out

@@ -1,0 +1,153 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"strings"
+	"time"
+
+	"github.com/go-playground/validator/v10"
+	"github.com/knadh/koanf/providers/env/v2"
+	"github.com/knadh/koanf/v2"
+)
+
+// EnvPrefix starts every setting. "__" separates levels: AGENTPLATFORM_DATABASE__HOST is database.host.
+const EnvPrefix = "AGENTPLATFORM_"
+
+const EnvProduction = "production"
+
+type Config struct {
+	Primary       Primary             `koanf:"primary"`
+	Server        ServerConfig        `koanf:"server"`
+	Database      DatabaseConfig      `koanf:"database"`
+	Redis         RedisConfig         `koanf:"redis"`
+	Auth          AuthConfig          `koanf:"auth"`
+	RateLimit     RateLimitConfig     `koanf:"rate_limit"`
+	Scheduler     SchedulerConfig     `koanf:"scheduler"`
+	Observability ObservabilityConfig `koanf:"observability"`
+}
+
+type Primary struct {
+	Env string `koanf:"env" validate:"required,oneof=local test staging production"`
+}
+
+type ServerConfig struct {
+	Port               int           `koanf:"port" validate:"min=1,max=65535"`
+	InternalPort       int           `koanf:"internal_port" validate:"min=1,max=65535,nefield=Port"`
+	ReadTimeout        time.Duration `koanf:"read_timeout" validate:"min=1s"`
+	WriteTimeout       time.Duration `koanf:"write_timeout" validate:"min=1s"`
+	IdleTimeout        time.Duration `koanf:"idle_timeout" validate:"min=1s"`
+	RequestTimeout     time.Duration `koanf:"request_timeout" validate:"min=100ms"`
+	ShutdownTimeout    time.Duration `koanf:"shutdown_timeout" validate:"min=1s"`
+	MaxBodyBytes       int64         `koanf:"max_body_bytes" validate:"min=1024"`
+	CORSAllowedOrigins []string      `koanf:"cors_allowed_origins"`
+}
+
+type DatabaseConfig struct {
+	Host            string        `koanf:"host" validate:"required"`
+	Port            int           `koanf:"port" validate:"min=1,max=65535"`
+	User            string        `koanf:"user" validate:"required"`
+	Password        string        `koanf:"password"`
+	Name            string        `koanf:"name" validate:"required"`
+	SSLMode         string        `koanf:"ssl_mode" validate:"oneof=disable allow prefer require verify-ca verify-full"`
+	MaxOpenConns    int32         `koanf:"max_open_conns" validate:"min=1"`
+	MinIdleConns    int32         `koanf:"min_idle_conns" validate:"min=0,ltefield=MaxOpenConns"`
+	ConnMaxLifetime time.Duration `koanf:"conn_max_lifetime" validate:"min=1s"`
+	ConnMaxIdleTime time.Duration `koanf:"conn_max_idle_time" validate:"min=1s"`
+	ConnectTimeout  time.Duration `koanf:"connect_timeout" validate:"min=1s"`
+
+	// Only the migrate mode uses these: it sets the login passwords of the two restricted roles.
+	AppPassword    string `koanf:"app_password"`
+	SystemPassword string `koanf:"system_password"`
+}
+
+type RedisConfig struct {
+	Address  string `koanf:"address" validate:"required"`
+	Password string `koanf:"password"`
+}
+
+type AuthConfig struct {
+	Provider       string `koanf:"provider" validate:"oneof=clerk local"`
+	ClerkSecretKey string `koanf:"clerk_secret_key" validate:"required_if=Provider clerk"`
+	// LocalSecret signs development tokens. The local provider refuses to start in production.
+	LocalSecret string `koanf:"local_secret" validate:"required_if=Provider local,omitempty,min=32"`
+}
+
+type RateLimitConfig struct {
+	UserPerSecond   int `koanf:"user_per_second" validate:"min=1"`
+	UserBurst       int `koanf:"user_burst" validate:"min=1"`
+	TenantPerSecond int `koanf:"tenant_per_second" validate:"min=1"`
+	TenantBurst     int `koanf:"tenant_burst" validate:"min=1"`
+}
+
+type SchedulerConfig struct {
+	OutboxPollInterval time.Duration `koanf:"outbox_poll_interval" validate:"min=10ms"`
+	OutboxBatchSize    int           `koanf:"outbox_batch_size" validate:"min=1,max=1000"`
+	EventRetention     time.Duration `koanf:"event_retention" validate:"min=24h"`
+}
+
+func defaults() *Config {
+	return &Config{
+		Server: ServerConfig{
+			Port: 18000, InternalPort: 18001,
+			ReadTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second,
+			RequestTimeout: 10 * time.Second, ShutdownTimeout: 25 * time.Second, MaxBodyBytes: 16 << 10,
+		},
+		Database: DatabaseConfig{
+			Port: 5432, SSLMode: "require", MaxOpenConns: 20, MinIdleConns: 2,
+			ConnMaxLifetime: 30 * time.Minute, ConnMaxIdleTime: 5 * time.Minute, ConnectTimeout: 5 * time.Second,
+		},
+		Auth:      AuthConfig{Provider: "clerk"},
+		RateLimit: RateLimitConfig{UserPerSecond: 10, UserBurst: 20, TenantPerSecond: 200, TenantBurst: 400},
+		Scheduler: SchedulerConfig{
+			OutboxPollInterval: 100 * time.Millisecond, OutboxBatchSize: 200, EventRetention: 30 * 24 * time.Hour,
+		},
+		Observability: defaultObservability(),
+	}
+}
+
+// Load reads settings from the given environment ("KEY=value" entries) on top of the defaults.
+// It returns every problem as an error and never exits the process.
+func Load(environ []string) (*Config, error) {
+	k := koanf.New(".")
+	err := k.Load(env.Provider(".", env.Opt{
+		Prefix:      EnvPrefix,
+		EnvironFunc: func() []string { return environ },
+		TransformFunc: func(key, value string) (string, any) {
+			key = strings.ToLower(strings.TrimPrefix(key, EnvPrefix))
+			key = strings.ReplaceAll(key, "__", ".")
+			if key == "server.cors_allowed_origins" {
+				return key, strings.Split(value, ",")
+			}
+			return key, value
+		},
+	}), nil)
+	if err != nil {
+		return nil, fmt.Errorf("read environment: %w", err)
+	}
+
+	cfg := defaults()
+	if err = k.Unmarshal("", cfg); err != nil {
+		return nil, fmt.Errorf("parse configuration: %w", err)
+	}
+	if err = cfg.validate(); err != nil {
+		return nil, fmt.Errorf("invalid configuration: %w", err)
+	}
+	return cfg, nil
+}
+
+func (c *Config) validate() error {
+	if err := validator.New(validator.WithRequiredStructEnabled()).Struct(c); err != nil {
+		return err
+	}
+	if _, _, err := net.SplitHostPort(c.Redis.Address); err != nil || strings.Contains(c.Redis.Address, "://") {
+		return errors.New("redis.address must be host:port, not a URL")
+	}
+	if c.IsProduction() && c.Auth.Provider == "local" {
+		return errors.New("auth.provider=local is not allowed in production")
+	}
+	return nil
+}
+
+func (c *Config) IsProduction() bool { return c.Primary.Env == EnvProduction }

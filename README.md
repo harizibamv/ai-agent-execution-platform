@@ -86,7 +86,7 @@ All on one laptop, with a fake model that answers in 0.5 s. Method, commands and
 | Submission latency | p50 7.5 ms, p95 10.6 ms, p99 27.1 ms |
 | Throughput with 1, 2 and 4 workers | 79, 148 and 204 to 228 runs/s |
 | 600 seeded crashes, 261 of them between the refund and its commit | 0 duplicate, 0 lost refunds |
-| Workers killed under load | 65 of 80 runs lost their worker; all completed with one refund each, the slowest in 20.4 s |
+| Workers killed under load | 62 of 80 runs lost their worker; all completed with one refund each, the slowest in 20.2 s |
 
 These are not production figures. The system is *designed* for 3 million orders a day (section 2 of the design has the arithmetic); that has not been demonstrated.
 

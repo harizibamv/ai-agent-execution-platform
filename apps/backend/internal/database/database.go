@@ -41,6 +41,7 @@ func poolConfig(cfg *config.Config, log *zerolog.Logger) (*pgxpool.Config, error
 	pc.MaxConnLifetimeJitter = cfg.Database.ConnMaxLifetime / 10
 	pc.MaxConnIdleTime = cfg.Database.ConnMaxIdleTime
 	pc.ConnConfig.ConnectTimeout = cfg.Database.ConnectTimeout
+	pc.ConnConfig.RuntimeParams["idle_in_transaction_session_timeout"] = strconv.FormatInt(cfg.Database.IdleTxTimeout.Milliseconds(), 10)
 	if threshold := cfg.Observability.Logging.SlowQueryThreshold; threshold > 0 {
 		pc.ConnConfig.Tracer = &slowQueryTracer{log: log, threshold: threshold}
 	}

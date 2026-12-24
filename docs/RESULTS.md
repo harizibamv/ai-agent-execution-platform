@@ -16,6 +16,8 @@ Everything here was measured on 2026-12-29 on one laptop. None of it is an estim
 
 **Other projects ran on this laptop during the tests.** The reports therefore show the CPU use of all other containers, in cores.
 
+The load tests ran before one late change: PostgreSQL now ends a transaction that is idle for 10 s. The failure suite ran after it.
+
 ## Summary
 
 | Question | Target | Measured |
@@ -25,7 +27,7 @@ Everything here was measured on 2026-12-29 on one laptop. None of it is an estim
 | Queue delay | | p50 0.12 s, p95 0.24 s, p99 0.29 s |
 | Run duration | | p50 2.61 s, p95 2.94 s, p99 3.17 s |
 | Orders refunded twice, all load tests | 0 | **0** |
-| Resume after a killed worker | < 30 s | The slowest of 80 runs took 20.4 s from submission to its end, including the time lost |
+| Resume after a killed worker | < 30 s | The slowest of 80 runs took 20.2 s from submission to its end, including the time lost |
 | One worker | | Saturates between 50 and 75 runs/s, at about 79 runs/s |
 | 1, 2 and 4 workers | | 79, 148 and 204 to 228 runs/s |
 
@@ -169,22 +171,23 @@ An earlier measurement gave only 124 runs/s for four workers. It did not repeat,
    166 crashes: before_commit, RUNNING
     31 crashes: before_commit, WAITING_FOR_TOOL
     67 crashes: claimed, RUNNING
---- PASS: TestR1_SeededCrashes (38.84s)
+--- PASS: TestR1_SeededCrashes (38.94s)
   60 runs, 90 messages, 360 deliveries, 60 refunds
---- PASS: TestR1_EveryMessageTwiceAndOutOfOrder (2.76s)
---- PASS: TestR3_WorkerPausedAfterTheRefundCannotCommit (0.33s)
-  80 runs completed, 65 recovered from a silent worker, exactly one refund each, slowest run 20.4 s
-  40 runs completed, 0 recovered from a silent worker, exactly one refund each, slowest run 9.2 s
-  40 runs completed, 0 recovered from a silent worker, exactly one refund each, slowest run 8.9 s
-  30 runs completed, 7 recovered from a silent worker, exactly one refund each, slowest run 18.8 s
-  30 runs completed, 7 recovered from a silent worker, exactly one refund each, slowest run 18.8 s
---- PASS: TestSystemSurvives (88.61s)
-    --- PASS: TestSystemSurvives/killed_workers (23.92s)
-    --- PASS: TestSystemSurvives/killed_redis (10.82s)
-    --- PASS: TestSystemSurvives/killed_postgres (9.67s)
-    --- PASS: TestSystemSurvives/R3_frozen_worker (21.13s)
+--- PASS: TestR1_EveryMessageTwiceAndOutOfOrder (3.08s)
+--- PASS: TestR3_WorkerPausedAfterTheRefundCannotCommit (0.45s)
+  80 runs completed, 62 recovered from a silent worker, 80 with one refund, 0 with an apology because a service was down, slowest run 20.2 s
+  40 runs completed, 0 recovered from a silent worker, 39 with one refund, 1 with an apology because a service was down, slowest run 13.5 s
+  40 runs completed, 0 recovered from a silent worker, 40 with one refund, 0 with an apology because a service was down, slowest run 13.2 s
+  30 runs completed, 15 recovered from a silent worker, 30 with one refund, 0 with an apology because a service was down, slowest run 19.2 s
+  30 runs completed, 15 recovered from a silent worker, 30 with one refund, 0 with an apology because a service was down, slowest run 19.2 s
+--- PASS: TestSystemSurvives (97.35s)
+    --- PASS: TestSystemSurvives/killed_workers (23.96s)
+    --- PASS: TestSystemSurvives/killed_redis (13.94s)
+    --- PASS: TestSystemSurvives/killed_postgres (13.71s)
+    --- PASS: TestSystemSurvives/R3_frozen_worker (20.27s)
 ```
 
 - **Seeded crashes:** each case takes one run through one to three crashes at random points, with approvals, rejections, lost replies, lost requests and late requests. `FAILURE_SEED` and `FAILURE_CASES` change them.
 - **Containers:** workers, Redis and PostgreSQL are killed with SIGKILL while runs are active, and a worker is frozen for longer than its lease. The five lines are: killed workers, killed Redis, killed PostgreSQL, a frozen worker, and the same runs again after it woke up and its writes were rejected.
+- **Runs with an apology:** the fake services fail for 5% of the requests. When every retry of a lookup fails, the agent apologizes and never proposes a refund. For each run the suite checks that the provider paid exactly what the platform recorded. It accepts a run without a refund only if a lookup failed and no refund was proposed. With `FAKE_FAILURE_RATE=0.3`, 21 of 190 runs ended this way and the suite passed.
 - **Does the suite notice a broken guard?** Two were broken on purpose: a new key for each refund attempt, and commits without the lease check. The seeded crashes failed both times.

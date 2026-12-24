@@ -101,7 +101,7 @@ services:
     environment:
       <<: *env
       AGENTPLATFORM_DATABASE__USER: unused
-      AGENTPLATFORM_FAKES__FAILURE_RATE: '0.05'
+      AGENTPLATFORM_FAKES__FAILURE_RATE: ${FAKE_FAILURE_RATE:-0.05} # share of requests that fail
     ports: ['127.0.0.1:18020:18020']
     depends_on:
       migrate: { condition: service_completed_successfully }

@@ -358,6 +358,7 @@ The stream reads events from PostgreSQL. Redis only signals that something is ne
 |---|---|---|---|
 | Worker crashes | Lease expires in 15 s | Requeue; next worker resumes from the checkpoint | A pause of up to about 18 s |
 | Worker freezes, then wakes | Its commit matches 0 rows | Commit rejected, worker drops the run | Nothing |
+| Worker freezes inside a transaction | Idle for 10 s | PostgreSQL ends the transaction and frees its locks, so the run can be recovered | A pause of up to about 18 s |
 | Crash around a refund | Open operation on resume | Look up by key, then record or resend with the same key | One refund |
 | Refund outcome cannot be found | Lookup retries exhausted | FAILED, alert, background checks continue | "We are checking this" |
 | Redis down | Failed publish or ping | Outbox rows wait; submissions still succeed; limiter falls back to a stricter per-process limit | Runs start late |

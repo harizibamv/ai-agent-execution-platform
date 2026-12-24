@@ -150,7 +150,7 @@ func baseConfig(address string) (*config.Config, error) {
 		},
 		Database: config.DatabaseConfig{
 			Host: host, Port: port, User: "postgres", Password: password, Name: "postgres", SSLMode: "disable",
-			MaxOpenConns: 10, ConnMaxLifetime: time.Hour, ConnMaxIdleTime: time.Minute, ConnectTimeout: 10 * time.Second,
+			MaxOpenConns: 10, ConnMaxLifetime: time.Hour, ConnMaxIdleTime: time.Minute, ConnectTimeout: 10 * time.Second, IdleTxTimeout: 10 * time.Second,
 			AppPassword: password, SystemPassword: password,
 		},
 		Auth:      config.AuthConfig{Provider: "local", LocalSecret: "0123456789abcdef0123456789abcdef"},

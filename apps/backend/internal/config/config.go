@@ -75,6 +75,9 @@ type DatabaseConfig struct {
 	ConnMaxLifetime time.Duration `koanf:"conn_max_lifetime" validate:"min=1s"`
 	ConnMaxIdleTime time.Duration `koanf:"conn_max_idle_time" validate:"min=1s"`
 	ConnectTimeout  time.Duration `koanf:"connect_timeout" validate:"min=1s"`
+	// IdleTxTimeout ends the transaction of a process that froze or vanished. Its locks would otherwise keep
+	// other workers from recovering the run, so it must be shorter than a lease.
+	IdleTxTimeout time.Duration `koanf:"idle_tx_timeout" validate:"min=100ms"`
 
 	// Only the migrate mode uses these: it sets the login passwords of the two restricted roles.
 	AppPassword    string `koanf:"app_password"`
@@ -154,7 +157,7 @@ func defaults() *Config {
 		},
 		Database: DatabaseConfig{
 			Port: 5432, SSLMode: "require", MaxOpenConns: 20, MinIdleConns: 2,
-			ConnMaxLifetime: 30 * time.Minute, ConnMaxIdleTime: 5 * time.Minute, ConnectTimeout: 5 * time.Second,
+			ConnMaxLifetime: 30 * time.Minute, ConnMaxIdleTime: 5 * time.Minute, ConnectTimeout: 5 * time.Second, IdleTxTimeout: 10 * time.Second,
 		},
 		Auth:      AuthConfig{Provider: "clerk"},
 		RateLimit: RateLimitConfig{UserPerSecond: 10, UserBurst: 20, TenantPerSecond: 200, TenantBurst: 400},
@@ -216,6 +219,9 @@ func (c *Config) validate() error {
 	}
 	if c.Worker.RenewInterval*2 > c.Worker.LeaseTTL {
 		return errors.New("worker.renew_interval must be at most half of worker.lease_ttl")
+	}
+	if c.Database.IdleTxTimeout >= c.Worker.LeaseTTL {
+		return errors.New("database.idle_tx_timeout must be shorter than worker.lease_ttl")
 	}
 	if c.Approvals.TTL >= c.Scheduler.MaxRunAge {
 		return errors.New("approvals.ttl must be shorter than scheduler.max_run_age")

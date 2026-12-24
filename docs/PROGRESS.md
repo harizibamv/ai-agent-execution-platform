@@ -7,7 +7,7 @@
 | 3 Agent loop | Done, 2026-12-29 |
 | 4 Side effects and approval | Done, 2026-12-29 |
 | 5 Operations | Done, 2026-12-29 |
-| 6 Proof | Built, 2026-12-29. One check is open, see below |
+| 6 Proof | Done, 2026-12-29 |
 
 ## Rules
 
@@ -125,17 +125,15 @@ Failure suite (`task test:failure`), load tests (`task load:*`), demo (`demo.sh`
 
 Checks run on the final code: format, vet, golangci-lint, build, govulncheck, all unit and integration tests, and the failure suite. The demo ran from a clean clone. The runbook's SQL ran on the local database, in a transaction that was rolled back.
 
-**Open check: the race detector.** The last full run found no data race, but `TestR8_ConcurrentIdenticalRequestsCreateOneRun` failed: some of its 50 requests were answered with 503 after 10 s. No second run was created. It failed again several times when it was repeated. What is known:
+The race detector found no data race in any run.
 
-- PostgreSQL had no blocked sessions then. It had answered and waited for the client for seconds. A submission uses one connection, so it cannot wait for a second one.
-- The laptop had 94 MB of free memory, and other projects used 10 to 12 cores.
-- The same test passed in the normal run and in the failure suite on the same code.
-
-This points to the overloaded machine, but it is not proved. The run has to be repeated when the machine is quiet.
+**Tests can fail at random on this laptop.** Now and then a connection through the port forwarding of Docker Desktop hangs for ten seconds or more, and the test that uses it fails with a 503 or a timeout. `TestR8_ConcurrentIdenticalRequestsCreateOneRun` opens many connections, so it hits this most often. Measured with the same test and database: 5 failures in 52 runs from Windows, 6 or more from a Linux container that used the forwarded port, and none in 120 runs from a container that connected to the database directly. The services in Compose connect directly. No test was changed because of this; run a failed one again.
 
 Not run: the CI workflow, because nothing has been pushed.
 
 Found on the way:
 
+- A worker that froze between two statements of a commit kept its row lock, and recovery skips locked rows. Its run could have waited for as long as the worker was frozen. PostgreSQL now ends such a transaction after 10 s, which is shorter than a lease. Test: `TestWorkerFrozenInsideATransactionDoesNotBlockRecovery`.
+- `TestSystemSurvives` failed once, because one of its runs ended without a refund. The test expected a refund for every run, but the agent rightly apologizes when a service fails on every retry. The data of that run was gone, so its cause is not proved. The case was reproduced 21 times with more service failures, and no refund was lost. The test now accepts a run without a refund only if a lookup failed and no refund was proposed, and it also compares the provider's payments with the records of every run.
 - The demo stopped before its last check when it was run from a clean clone on Windows. Fixed.
 - A checkout on Windows changed the line endings, which breaks a test. `.gitattributes` prevents it.

@@ -158,23 +158,39 @@ func (s *platform) finish(t *testing.T, runs []run) int {
 	for _, r := range paid.Refunds {
 		amounts[r.Refund.Order] = append(amounts[r.Refund.Order], r.Refund.Amount)
 	}
-	recovered, slowest := 0, 0.0
+	recovered, apologies, slowest := 0, 0, 0.0
 	for _, r := range runs {
 		var state, code string
 		var recoveries, gaps int
 		var seconds float64
+		var recorded []int64 // refunds that the platform says were paid
+		var proposed int     // refunds in any state
+		var serviceFailed bool
 		require.NoError(t, s.db.QueryRow(t.Context(), `
 			SELECT state, coalesce(error_code, ''), (SELECT count(*) FROM execution_events WHERE execution_id = e.id AND type = 'execution.recovered'),
 				extract(epoch FROM finished_at - created_at)::float8,
-				(SELECT count(*) FROM (SELECT seq, row_number() OVER (ORDER BY seq) AS n FROM execution_events WHERE execution_id = e.id) x WHERE seq <> n)
-			FROM executions e WHERE id = $1`, r.id).Scan(&state, &code, &recoveries, &seconds, &gaps))
+				(SELECT count(*) FROM (SELECT seq, row_number() OVER (ORDER BY seq) AS n FROM execution_events WHERE execution_id = e.id) x WHERE seq <> n),
+				(SELECT array_agg(amount_paise) FROM tool_calls WHERE execution_id = e.id AND tool = 'issue_refund' AND state = 'SUCCEEDED'),
+				(SELECT count(*) FROM tool_calls WHERE execution_id = e.id AND tool = 'issue_refund'),
+				EXISTS (SELECT 1 FROM execution_events WHERE execution_id = e.id AND type = 'tool.failed')
+			FROM executions e WHERE id = $1`, r.id).Scan(&state, &code, &recoveries, &seconds, &gaps, &recorded, &proposed, &serviceFailed))
 		assert.Equal(t, "COMPLETED", state, "%s %s", r.order, code)
-		assert.Equal(t, []int64{r.amount}, amounts[r.order], "%s is refunded exactly once", r.order)
+		assert.Equal(t, recorded, amounts[r.order], "%s: the provider paid what the platform recorded", r.order)
+		// The fake services fail for some requests. When every retry of a lookup fails, the agent apologizes and
+		// never proposes a refund. That is the only way to end without one.
+		if proposed == 0 && serviceFailed {
+			apologies++
+		} else {
+			assert.Equal(t, []int64{r.amount}, amounts[r.order], "%s is refunded exactly once", r.order)
+		}
 		assert.Zero(t, gaps, "events of %s", r.order)
 		recovered, slowest = recovered+min(recoveries, 1), max(slowest, seconds)
 	}
-	t.Logf("%d runs completed, %d recovered from a silent worker, exactly one refund each, slowest run %.1f s", len(runs), recovered, slowest)
-	if t.Failed() {
+	assert.Less(t, apologies, len(runs)/2, "most runs get their refund")
+	if !t.Failed() {
+		t.Logf("%d runs completed, %d recovered from a silent worker, %d with one refund, %d with an apology because a service was down, slowest run %.1f s",
+			len(runs), recovered, len(runs)-apologies, apologies, slowest)
+	} else {
 		logs, _ := stack.Compose(context.Background(), "logs", "--no-color", "--tail", "40", "worker", "scheduler")
 		t.Log(logs)
 	}

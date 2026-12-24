@@ -1,0 +1,39 @@
+name: ci
+
+on:
+  push: { branches: [main] }
+  pull_request:
+
+permissions: { contents: read }
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run: { working-directory: apps/backend }
+
+jobs:
+  check:
+    name: ${{ matrix.task }}
+    runs-on: ubuntu-24.04 # has Docker, for the tests that need PostgreSQL and Redis
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        task: ['fmt:check', lint, build, test, 'test:race', vuln, 'test:failure']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: apps/backend/go.mod
+          cache-dependency-path: apps/backend/**/go.sum
+      - run: go tool -modfile=tools/go.mod task ${{ matrix.task }}
+
+  demo:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: ./demo.sh
+        working-directory: .

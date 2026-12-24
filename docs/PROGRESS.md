@@ -7,15 +7,15 @@
 | 3 Agent loop | Done, 2026-12-29 |
 | 4 Side effects and approval | Done, 2026-12-29 |
 | 5 Operations | Done, 2026-12-29 |
-| 6 Proof | Not started |
+| 6 Proof | Built, 2026-12-29. One check is open, see below |
 
 ## Rules
 
 | Rule | Tests | State |
 |---|---|---|
-| R1 | `TestR1_OneRefundAfterACrashAtEveryPoint`, `..._UnknownOutcomeIsCheckedBeforeEveryRetry`, `..._UnresolvedRefundFailsTheRunAndIsReconciled` | Passing |
+| R1 | `TestR1_SeededCrashes`, `TestR1_EveryMessageTwiceAndOutOfOrder`, `TestR1_OneRefundAfterACrashAtEveryPoint`, `..._UnknownOutcomeIsCheckedBeforeEveryRetry`, `..._UnresolvedRefundFailsTheRunAndIsReconciled` | Passing |
 | R2 | `TestR2_OnlyListedTransitionsAreAllowed`, `TestR2_DatabaseAllowsTheSameTransitionsAsGo`, `TestR2_CommitRejectsAnIllegalTransition`, `TestR2_ModelRepliesCannotSetTheState` | Passing |
-| R3 | `TestR3_ExpiredLeaseCannotWrite`, `TestR3_PausedWorkerWakesUpAndIsRejected` | Passing |
+| R3 | `TestR3_ExpiredLeaseCannotWrite`, `TestR3_PausedWorkerWakesUpAndIsRejected`, `TestR3_WorkerPausedAfterTheRefundCannotCommit`, `TestSystemSurvives/R3_frozen_worker` | Passing |
 | R4 | `TestR4_ReadOnlyToolsNeedValidAuthorizedArguments`, `..._SideEffectsNeedADispatchedRecord`, `..._BadRefundProposalsReachNoProvider`, `..._InjectedRefundIsBlockedByThePolicy`, `..._ConcurrentRunsShareOneRefundLimit` | Passing |
 | R5 | `TestR5_*` in `internal/agent`, `internal/repository` and `internal/router` | Passing |
 | R6 | `TestR6_ActiveTimeLimitStopsTheRun`, `..._StepLimitStopsAModelThatNeverFinishes`, `..._TokenAndCostLimitsHoldBeforeEachCall`, `..._ReportedOveruseStopsTheRun`, `..._LostCallsCountWithTheirReservation` | Passing |
@@ -118,3 +118,24 @@ Changes to the design:
 - Quotas are 1,000 active runs and 100 USD a day by default, in the `tenants` table. There is no API to change them.
 - Hints to streams come from workers only. After other changes, such as an approval, a stream sees the event at its next look, within one second.
 - `usage_hourly` is never cleaned up.
+
+## Milestone 6
+
+Failure suite (`task test:failure`), load tests (`task load:*`), demo (`demo.sh`), CI configuration, runbook and README. The numbers are in `RESULTS.md`.
+
+Checks run on the final code: format, vet, golangci-lint, build, govulncheck, all unit and integration tests, and the failure suite. The demo ran from a clean clone. The runbook's SQL ran on the local database, in a transaction that was rolled back.
+
+**Open check: the race detector.** The last full run found no data race, but `TestR8_ConcurrentIdenticalRequestsCreateOneRun` failed: some of its 50 requests were answered with 503 after 10 s. No second run was created. It failed again several times when it was repeated. What is known:
+
+- PostgreSQL had no blocked sessions then. It had answered and waited for the client for seconds. A submission uses one connection, so it cannot wait for a second one.
+- The laptop had 94 MB of free memory, and other projects used 10 to 12 cores.
+- The same test passed in the normal run and in the failure suite on the same code.
+
+This points to the overloaded machine, but it is not proved. The run has to be repeated when the machine is quiet.
+
+Not run: the CI workflow, because nothing has been pushed.
+
+Found on the way:
+
+- The demo stopped before its last check when it was run from a clean clone on Windows. Fixed.
+- A checkout on Windows changed the line endings, which breaks a test. `.gitattributes` prevents it.

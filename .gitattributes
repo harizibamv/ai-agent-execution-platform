@@ -1,2 +1,2 @@
+# The same line endings everywhere: scripts, formatting checks and tests depend on them.
 * text=auto eol=lf
-*.jpg binary

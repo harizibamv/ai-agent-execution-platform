@@ -34,7 +34,7 @@ tasks:
   lint:
     desc: go vet and golangci-lint
     cmds:
-      - go vet -tags integration ./...
+      - go vet -tags integration,failure ./...
       - '{{.TOOL}} golangci-lint run ./...'
   build:
     desc: compile everything
@@ -58,3 +58,20 @@ tasks:
     cmds:
       - go test -race -tags integration -run '^$' ./...
       - '{{.WITH_STORES}} go test -race -tags integration -count=1 -parallel 4 -timeout 8m ./...'
+  test:failure:
+    desc: 600 seeded crashes, message chaos and every rule test, then kill and freeze real containers (needs Docker)
+    cmds:
+      - go test -tags integration,failure -run '^$' ./...
+      - '{{.WITH_STORES}} go test -tags integration,failure -count=1 -v -parallel 8 -timeout 10m -run "^TestR[1-8]_" ./...'
+      - go test -tags failure -count=1 -v -timeout 10m ./internal/testing/system
+
+  # Load tests use the fake model and their own containers. Stop other heavy work before running them.
+  load:steady:
+    desc: 50 submissions/s for 10 minutes on 2 workers
+    cmds: [go run ./internal/testing/load steady]
+  load:ramp:
+    desc: rising rates on one worker, to find where it saturates
+    cmds: [go run ./internal/testing/load ramp]
+  load:workers:
+    desc: throughput with 1, 2 and 4 workers
+    cmds: [go run ./internal/testing/load workers]

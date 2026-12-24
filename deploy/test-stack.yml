@@ -1,0 +1,22 @@
+# Added to docker-compose.yml by the failure suite and the load tests. They run in their own Compose project
+# with their own data. Tracing is off, because nothing collects the traces.
+x-quiet: &quiet
+  environment: { AGENTPLATFORM_OBSERVABILITY__TRACING__OTLP_ENDPOINT: '' }
+
+services:
+  postgres:
+    command: postgres -c shared_buffers=256MB -c max_connections=200 -c shared_preload_libraries=pg_stat_statements # the load test runs up to 4 workers
+    ports: !override ['127.0.0.1:18060:5432']
+  redis:
+    ports: !reset []
+  api:
+    <<: *quiet
+    ports: !override ['127.0.0.1:18061:18000']
+  scheduler:
+    <<: *quiet
+    ports: !reset []
+  worker:
+    <<: *quiet
+  fakes:
+    <<: *quiet
+    ports: !override ['127.0.0.1:18062:18020']

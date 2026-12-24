@@ -1,6 +1,6 @@
 # AI Agent Execution Platform: Design
 
-Status: **approved 2026-12-28**. `docs/PROGRESS.md` says what is built. Every performance figure here is a design target or an estimate; none is a measurement. Measurements will go in `docs/RESULTS.md`.
+Status: **approved 2026-12-28**. `docs/PROGRESS.md` says what is built. Every performance figure here is a design target or an estimate; none is a measurement. Measurements are in `docs/RESULTS.md`.
 
 Contents: [1 Requirements](#1-requirements) · [2 Capacity](#2-capacity-arithmetic) · [3 Architecture](#3-architecture) · [4 State machine](#4-state-machine) · [5 Execution protocol](#5-execution-protocol) · [6 Side effects](#6-side-effects-and-approval) · [7 Agent loop](#7-agent-loop) · [8 Data model](#8-data-model) · [9 API and events](#9-api-and-event-contracts) · [10 Failures](#10-failure-table) · [11 Security](#11-trust-boundaries-and-threats) · [12 Observability](#12-observability) · [13 Decisions](#13-main-decisions) · [14 Diagram coverage](#14-diagram-coverage) · [15 Testing](#15-how-each-rule-is-proved) · [16 Milestones](#16-milestones) · [17 Production topology](#17-production-topology) · [18 Boilerplate review](#18-boilerplate-review)
 
@@ -44,7 +44,7 @@ First use case: a customer reports a late order or a missing item. The agent rea
 | Row writes | 300 steps/s × about 5 rows (run, step, checkpoint, events) | about 1,500/s, plus submissions |
 | Lease renewals | 2,000 runs ÷ 5 s, batched into one statement per worker | 400 row updates/s in 2 statements/s for 10 workers |
 | Busy DB connections | 350 transactions/s × about 10 ms | about 4; pools are sized for tail latency, not the average |
-| Worker processes | 2,000 runs ÷ 200 concurrent runs each | 10, plus 2 or 3 spare. Runs mostly wait on I/O. **200 per process must be verified by the load test.** |
+| Worker processes | 2,000 runs ÷ 200 concurrent runs each | 10, plus 2 or 3 spare. Runs mostly wait on I/O. The load test confirmed 200 per process, see `RESULTS.md`. |
 | Events | 150,000 × about 15 × 500 B | 2.25 M rows, about 1.1 GB/day |
 | Checkpoints | 150,000 × 6 × about 4 KB | 900,000 rows, about 3.6 GB/day |
 

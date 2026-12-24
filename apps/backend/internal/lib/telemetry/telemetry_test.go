@@ -61,3 +61,15 @@ func TestMetricsDoNotUseReservedLabels(t *testing.T) {
 		assert.NotRegexp(t, reserved, d.String())
 	}
 }
+
+func TestEveryAlertIsInTheRunbook(t *testing.T) {
+	alerts, err := os.ReadFile("../../../../../deploy/monitoring/alerts.yml")
+	require.NoError(t, err)
+	runbook, err := os.ReadFile("../../../../../docs/RUNBOOK.md")
+	require.NoError(t, err)
+	names := regexp.MustCompile(`alert: (\w+)`).FindAllStringSubmatch(string(alerts), -1)
+	require.NotEmpty(t, names)
+	for _, name := range names {
+		assert.Contains(t, string(runbook), "\n## "+name[1]+"\n")
+	}
+}

@@ -3,7 +3,7 @@ version: "2"
 # Based on the boilerplate's configuration. Linters that no longer exist in v2 and pure style limits
 # (function length, magic numbers, no globals) are left out.
 run:
-  build-tags: [integration]
+  build-tags: [integration, failure]
 
 linters:
   default: none

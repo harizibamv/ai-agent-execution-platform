@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -36,12 +37,12 @@ const (
 
 // Effect is a refund or message that was really carried out.
 type Effect struct {
-	ID     string
-	Tenant string
-	Key    string
-	Path   string // "/refunds" or "/messages"
-	Refund external.RefundRequest
-	Text   string
+	ID     string                 `json:"id"`
+	Tenant string                 `json:"tenant_id"`
+	Key    string                 `json:"idempotency_key"`
+	Path   string                 `json:"-"` // "/refunds" or "/messages"
+	Refund external.RefundRequest `json:"refund"`
+	Text   string                 `json:"-"`
 }
 
 type orderKey struct{ tenant, id string }
@@ -124,12 +125,21 @@ func (s *Services) lookup(tenantID, orderID string) (record, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r, ok := s.orders[orderKey{tenantID, orderID}]
-	// Load tests need any number of orders. The customer is part of the ID: ord_load_<customer>_<n>.
-	if rest, isLoad := strings.CutPrefix(orderID, "ord_load_"); !ok && isLoad {
-		customer, _, _ := strings.Cut(rest, "_")
-		return newRecord(orderID, customer, 40, ""), true
+	if ok {
+		return r, true
 	}
-	return r, ok
+	// Tests and the demo need any number of orders. Lateness and customer are part of the ID:
+	// ord_late<minutes>_<customer>_<n>, where the customer has no underscore.
+	rest, isLate := strings.CutPrefix(orderID, "ord_late")
+	parts := strings.Split(rest, "_")
+	if !isLate || len(parts) != 3 {
+		return record{}, false
+	}
+	late, err := strconv.Atoi(parts[0])
+	if err != nil {
+		return record{}, false
+	}
+	return newRecord(orderID, parts[1], late, ""), true
 }
 
 func (s *Services) fails() bool {
@@ -154,6 +164,11 @@ func (s *Services) Handler() http.Handler {
 		p.Topic = r.PathValue("topic")
 		return found(p, ok)
 	}))
+	// What was really paid, for the demo and for tests of the whole system.
+	mux.HandleFunc("GET /refunds", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"refunds": append([]Effect{}, s.Effects("/refunds")...)})
+	})
 	for _, path := range []string{"/refunds", "/messages"} {
 		mux.HandleFunc("GET "+path+"/{key}", s.serve(func(r *http.Request) (any, int) {
 			receipt, ok := s.find(r.Header.Get(external.HeaderTenant), path, r.PathValue("key"))

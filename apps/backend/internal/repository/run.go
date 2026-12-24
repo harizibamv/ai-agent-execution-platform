@@ -243,6 +243,9 @@ func (r *RunRepository) Commit(ctx context.Context, run *model.Run, c *model.Com
 				id, run.TenantID, run.ID, next.Steps, call.Model, call.Purpose, call.Input, call.CacheRead,
 				call.CacheWrite, call.Output, call.Cost, call.Latency.Milliseconds(), now)
 		}
+		if c.LostCall {
+			queueLostCall(batch, run, next.Steps, now)
+		}
 		if c.Checkpoint != nil {
 			batch.Queue(`INSERT INTO checkpoints (tenant_id, execution_id, seq, data, created_at) VALUES ($1, $2, $3, $4, $5)`,
 				run.TenantID, run.ID, next.Steps, c.Checkpoint, now)
@@ -287,6 +290,17 @@ func (r *RunRepository) Renew(ctx context.Context, owner string, leases []model.
 	}
 	return held, nil
 }
+
+// queueLostCall records a call whose answer never arrived. It cost at most what was reserved for it.
+func queueLostCall(batch *pgx.Batch, run *model.Run, step int, at time.Time) {
+	if run.Reserved.Tokens > 0 {
+		batch.Queue(insertLostCall+` VALUES (gen_random_uuid(), $1, $2, $3, 'unknown', $4, $5, 0, 0, 0, $6, 0, $7)`,
+			run.TenantID, run.ID, step, model.PurposeLost, run.Reserved.Tokens, run.Reserved.CostNanoUSD, at)
+	}
+}
+
+const insertLostCall = `INSERT INTO llm_calls (id, tenant_id, execution_id, step, model, purpose, input_tokens, cache_read_tokens,
+	cache_write_tokens, output_tokens, cost_nano_usd, latency_ms, created_at)`
 
 func queueEvents(batch *pgx.Batch, e *model.Execution, events []model.NewEvent, firstSeq int64, at time.Time) error {
 	for i, event := range events {

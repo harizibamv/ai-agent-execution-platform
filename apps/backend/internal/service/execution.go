@@ -89,10 +89,17 @@ func (s *ExecutionService) Submit(ctx context.Context, who auth.Identity, req Su
 		KeyExpiresAt:   now.Add(idempotencyKeyLifetime),
 		OutboxID:       outboxID,
 	})
+	var quota repository.QuotaError
 	switch {
 	case errors.As(err, &repository.IdempotencyMismatchError{}):
 		return nil, false, errs.WithCode(http.StatusConflict, errs.CodeIdempotencyConflict,
 			"This Idempotency-Key was already used with a different request")
+	case errors.As(err, &quota):
+		message := "The tenant has too many active runs. Try again when some have finished"
+		if quota.Quota == model.QuotaDailyCost {
+			message = "The tenant's model budget for today is used up. It starts again at 00:00 UTC"
+		}
+		return nil, false, errs.WithCode(http.StatusTooManyRequests, errs.CodeQuotaExceeded, message)
 	case errors.Is(err, repository.ErrUnknownTenant):
 		return nil, false, errs.Forbidden()
 	case err != nil:
@@ -137,6 +144,11 @@ func (s *ExecutionService) Get(ctx context.Context, who auth.Identity, id uuid.U
 	}
 	actions, err := s.actions.List(ctx, who.TenantID, id)
 	return run, actions, err
+}
+
+// Events returns the run's events after the given number.
+func (s *ExecutionService) Events(ctx context.Context, who auth.Identity, id uuid.UUID, after int64, limit int) (*repository.EventPage, error) {
+	return s.executions.Events(ctx, who.TenantID, visibleUser(who), id, after, limit)
 }
 
 // List returns one page and the cursor of the next page, or uuid.Nil on the last page.

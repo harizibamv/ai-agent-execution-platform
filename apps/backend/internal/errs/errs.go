@@ -9,6 +9,7 @@ import (
 const (
 	CodeIdempotencyConflict = "IDEMPOTENCY_CONFLICT"
 	CodeRateLimited         = "RATE_LIMITED"
+	CodeQuotaExceeded       = "QUOTA_EXCEEDED"
 	CodeInvalidState        = "INVALID_STATE"
 	CodeSelfApproval        = "SELF_APPROVAL_FORBIDDEN"
 	CodeApprovalExpired     = "APPROVAL_EXPIRED"

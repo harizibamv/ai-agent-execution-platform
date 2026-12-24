@@ -234,7 +234,7 @@ func TestR1_UnresolvedRefundFailsTheRunAndIsReconciled(t *testing.T) {
 	metrics, log := telemetry.NewMetrics(), zerolog.Nop()
 	reconcile := func(after time.Duration) {
 		clk := clock.NewFake(time.Now().Add(after))
-		s := service.NewScheduler(config.SchedulerConfig{}, nil, nil, repository.NewRecoveryRepository(h.db.System, clk, idgen.V7{}), nil,
+		s := service.NewScheduler(config.SchedulerConfig{}, nil, nil, repository.NewRecoveryRepository(h.db.System, clk, idgen.V7{}), nil, nil,
 			h.registry(), clk, metrics, &log)
 		_, err := s.Reconcile(t.Context())
 		require.NoError(t, err)

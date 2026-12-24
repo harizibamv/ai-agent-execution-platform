@@ -24,7 +24,9 @@ import (
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/auth"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/clock"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/idgen"
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/notify"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/telemetry"
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/repository"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/server"
 	apptest "github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/testing"
 )
@@ -45,7 +47,7 @@ func newAPI(t *testing.T, client *redis.Client) *api {
 	require.NoError(t, err)
 	log := zerolog.Nop()
 	s := &server.Server{Config: db.Config, Logger: &log, DB: db.App, Redis: client, Metrics: telemetry.NewMetrics()}
-	ts := httptest.NewServer(NewAPI(s, issuer, clk, idgen.V7{}))
+	ts := httptest.NewServer(NewAPI(s, notify.NewHub(client), issuer, clk, idgen.V7{}))
 	t.Cleanup(ts.Close)
 	return &api{t: t, db: db, url: ts.URL, issuer: issuer, clock: clk}
 }
@@ -222,6 +224,16 @@ func TestR7_RowLevelSecurityWithoutTenantFilter(t *testing.T) {
 		assert.Equal(t, 1, n, "llm_calls: only the tenant's own row")
 		return err
 	}))
+	require.NoError(t, repository.NewUsageRepository(a.db.System, clock.System{}).Refresh(ctx))
+	for _, table := range []string{"usage_hourly", "tenant_usage", "tenants"} {
+		assert.GreaterOrEqual(t, a.count(table), 2, table)
+		require.NoError(t, a.db.App.WithTenant(ctx, apptest.TenantB, func(tx pgx.Tx) error {
+			var n int
+			err := tx.QueryRow(ctx, "SELECT count(*) FROM "+table).Scan(&n)
+			assert.Equal(t, 1, n, "%s: only the tenant's own row", table)
+			return err
+		}))
+	}
 	err := a.db.App.WithTenant(ctx, apptest.TenantB, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `INSERT INTO outbox VALUES ($1, $2, 'x', '{}', now())`, uuid.New(), apptest.TenantA)
 		return err

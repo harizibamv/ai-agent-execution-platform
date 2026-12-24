@@ -13,6 +13,7 @@ x-env: &env
   AGENTPLATFORM_DATABASE__NAME: agentplatform
   AGENTPLATFORM_DATABASE__SSL_MODE: disable
   AGENTPLATFORM_REDIS__ADDRESS: redis:6379
+  AGENTPLATFORM_OBSERVABILITY__TRACING__OTLP_ENDPOINT: http://jaeger:4318
   AGENTPLATFORM_AUTH__PROVIDER: local
   AGENTPLATFORM_AUTH__LOCAL_SECRET: local-development-secret-not-for-production
 
@@ -88,6 +89,7 @@ services:
       AGENTPLATFORM_DATABASE__USER: agentplatform_app
       AGENTPLATFORM_DATABASE__PASSWORD: local-app
       AGENTPLATFORM_SERVICES__URL: http://fakes:18020
+      AGENTPLATFORM_LLM__FAKE_LATENCY: ${FAKE_LATENCY:-500ms} # how long the fake model takes to answer
     depends_on:
       migrate: { condition: service_completed_successfully }
       fakes: { condition: service_started }
@@ -103,6 +105,33 @@ services:
     ports: ['127.0.0.1:18020:18020']
     depends_on:
       migrate: { condition: service_completed_successfully }
+
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0
+    mem_limit: 384m
+    ports: ['127.0.0.1:18050:16686']
+
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    mem_limit: 384m
+    command: [--config.file=/etc/prometheus/prometheus.yml, --storage.tsdb.retention.time=2d, --storage.tsdb.retention.size=512MB]
+    ports: ['127.0.0.1:18030:9090']
+    volumes: ['./deploy/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro', './deploy/monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro']
+
+  # Local only: anyone on this machine can look at the dashboard without logging in.
+  grafana:
+    image: grafana/grafana:13.4.1
+    mem_limit: 256m
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: 'true'
+      GF_AUTH_DISABLE_LOGIN_FORM: 'true'
+      GF_ANALYTICS_REPORTING_ENABLED: 'false'
+      GF_ANALYTICS_CHECK_FOR_UPDATES: 'false'
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/agentplatform.json
+    ports: ['127.0.0.1:18040:3000']
+    volumes:
+      - ./deploy/monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
 
 volumes:
   postgres:

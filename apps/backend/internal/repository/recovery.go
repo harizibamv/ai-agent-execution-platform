@@ -33,6 +33,7 @@ type Recovered struct {
 	TenantID    string
 	State       model.State // QUEUED, or FAILED when it was recovered too often
 	Recoveries  int
+	Overdue     time.Duration // since the lease ended
 }
 
 // RecoverExpired queues runs whose workers stopped renewing the lease. SKIP LOCKED leaves runs alone
@@ -42,7 +43,8 @@ func (r *RecoveryRepository) RecoverExpired(ctx context.Context, limit int) ([]R
 	now := r.clock.Now()
 	err := pgx.BeginFunc(ctx, r.db.Pool, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
-			SELECT id, tenant_id, state, last_event_seq, recoveries FROM executions
+			SELECT id, tenant_id, state, last_event_seq, recoveries,
+				(extract(epoch FROM clock_timestamp() - lease_expires_at) * 1000)::bigint FROM executions
 			WHERE state IN ('RUNNING', 'WAITING_FOR_TOOL') AND lease_expires_at <= clock_timestamp()
 			LIMIT $1 FOR UPDATE SKIP LOCKED`, limit)
 		if err != nil {
@@ -51,6 +53,7 @@ func (r *RecoveryRepository) RecoverExpired(ctx context.Context, limit int) ([]R
 		type expired struct {
 			parkedRun
 			Recoveries int
+			OverdueMS  int64
 		}
 		list, err := pgx.CollectRows(rows, pgx.RowToStructByPos[expired])
 		if err != nil {
@@ -68,6 +71,8 @@ func (r *RecoveryRepository) RecoverExpired(ctx context.Context, limit int) ([]R
 			if !model.CanTransition(e.State, to) {
 				return fmt.Errorf("%w: %s to %s", ErrInvalidTransition, e.State, to)
 			}
+			batch.Queue(insertLostCall+` SELECT gen_random_uuid(), tenant_id, id, steps + 1, 'unknown', $2, reserved_tokens, 0, 0, 0,
+				reserved_cost_nano_usd, 0, $3 FROM executions WHERE id = $1 AND reserved_tokens > 0`, e.ID, model.PurposeLost, now)
 			batch.Queue(`
 				UPDATE executions SET state = $2, version = version + 1, updated_at = $3, recoveries = recoveries + 1,
 					active_ms = `+spentActiveMS+`, active_since = NULL, lease_owner = NULL, lease_expires_at = NULL,
@@ -88,7 +93,8 @@ func (r *RecoveryRepository) RecoverExpired(ctx context.Context, limit int) ([]R
 					return err
 				}
 			}
-			recovered = append(recovered, Recovered{ExecutionID: e.ID, TenantID: e.TenantID, State: to, Recoveries: e.Recoveries + 1})
+			recovered = append(recovered, Recovered{ExecutionID: e.ID, TenantID: e.TenantID, State: to, Recoveries: e.Recoveries + 1,
+				Overdue: time.Duration(e.OverdueMS) * time.Millisecond})
 		}
 		if err = tx.SendBatch(ctx, batch).Close(); err != nil {
 			return fmt.Errorf("recover runs: %w", err)

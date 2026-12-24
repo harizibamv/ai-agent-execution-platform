@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/external"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/llm"
@@ -134,6 +135,8 @@ func (r *Registry) Settle(ctx context.Context, c AuthorizedCall, recorded *model
 		string(recorded.ArgsHash) != string(model.HashArgs(c.Name(), c.raw)) {
 		return model.ToolCall{}, errors.New("the call was not dispatched")
 	}
+	ctx, span := tracer.Start(ctx, "tool "+c.Name())
+	defer span.End()
 	result, key := *recorded, recorded.ID.String()
 	var receipt *external.Receipt
 	err := r.retry(ctx, func() (err error) {
@@ -151,6 +154,7 @@ func (r *Registry) Settle(ctx context.Context, c AuthorizedCall, recorded *model
 	default:
 		result.State = model.CallUnknown
 	}
+	span.SetAttributes(attribute.String("tool_call_id", key), attribute.String("result", string(result.State)))
 	return result, nil
 }
 

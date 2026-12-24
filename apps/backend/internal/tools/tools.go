@@ -14,6 +14,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/codes"
+
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/config"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/external"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/auth"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/llm"
@@ -91,6 +96,15 @@ type Registry struct {
 	wait  func(context.Context, time.Duration) error
 	rules policy.RefundRules
 	s     Services
+	reads *prometheus.CounterVec // may be nil
+}
+
+var tracer = otel.Tracer(config.ServiceName)
+
+// Count makes the registry count read-only calls. The runner counts the others, when they are stored.
+func (r *Registry) Count(calls *prometheus.CounterVec) *Registry {
+	r.reads = calls
+	return r
 }
 
 type Services struct {
@@ -247,10 +261,22 @@ func (r *Registry) Authorize(c Caller, p Proposal) (AuthorizedCall, *Error) {
 }
 
 // Read runs a read-only call and retries it while the service is unavailable.
-func (r *Registry) Read(ctx context.Context, c AuthorizedCall) (json.RawMessage, *Error) {
+func (r *Registry) Read(ctx context.Context, c AuthorizedCall) (data json.RawMessage, problem *Error) {
 	if c.tool == nil || c.tool.effect != nil {
 		return nil, &Error{CodeInternal, "The call was not authorized"}
 	}
+	ctx, span := tracer.Start(ctx, "tool "+c.Name())
+	defer span.End()
+	defer func() {
+		result := "succeeded"
+		if problem != nil {
+			result = "failed"
+			span.SetStatus(codes.Error, problem.Code)
+		}
+		if r.reads != nil {
+			r.reads.WithLabelValues(c.Name(), result).Inc()
+		}
+	}()
 	var v any
 	err := r.retry(ctx, func() (err error) {
 		v, err = c.tool.run(ctx, c.caller, c.args)

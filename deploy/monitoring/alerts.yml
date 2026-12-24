@@ -1,0 +1,32 @@
+groups:
+  - name: agentplatform
+    rules:
+      - alert: UnresolvedActions
+        expr: max(agentplatform_unresolved_actions) > 0
+        for: 5m
+        labels: { severity: critical }
+        annotations: { summary: "The outcome of {{ $value }} actions is unknown. Money may have moved." }
+      - alert: SchedulerSilent
+        expr: absent(agentplatform_scheduler_last_success_timestamp_seconds{task="outbox"}) or time() - max by (task) (agentplatform_scheduler_last_success_timestamp_seconds{task!="maintenance"}) > 60
+        for: 1m
+        labels: { severity: critical }
+        annotations: { summary: "Scheduler task {{ $labels.task }} has not succeeded for a minute." }
+      - alert: OutboxBehind
+        expr: max(agentplatform_outbox_oldest_age_seconds) > 30
+        for: 1m
+        labels: { severity: critical }
+        annotations: { summary: "Messages wait {{ $value | humanizeDuration }} for the queue. Is Redis down?" }
+      - alert: QueueDelayHigh
+        expr: histogram_quantile(0.99, sum by (le) (rate(agentplatform_queue_delay_seconds_bucket[5m]))) > 10
+        for: 5m
+        labels: { severity: warning }
+        annotations: { summary: "Runs wait {{ $value | humanizeDuration }} (p99) for a worker. Add workers." }
+      - alert: WorkersCrash
+        expr: sum(increase(agentplatform_recoveries_total[10m])) > 5
+        labels: { severity: warning }
+        annotations: { summary: "{{ $value | humanize }} runs lost their worker in 10 minutes." }
+      - alert: RunsFail
+        expr: sum(rate(agentplatform_runs_finished_total{state="FAILED"}[10m])) / sum(rate(agentplatform_runs_finished_total[10m])) > 0.05
+        for: 5m
+        labels: { severity: warning }
+        annotations: { summary: "{{ $value | humanizePercentage }} of runs fail." }

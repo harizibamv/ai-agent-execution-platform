@@ -7,13 +7,20 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/config"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/telemetry"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/model"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/repository"
@@ -44,6 +51,7 @@ type Config struct {
 	LeaseTTL   time.Duration
 	RenewEvery time.Duration
 	RetryDelay time.Duration     // first wait after a failed step or commit; it doubles
+	Notify     func(uuid.UUID)   // called after each change of a run; may be nil
 	Fault      func(Point) error // tests only: an error stops the worker as a crash would
 }
 
@@ -161,7 +169,14 @@ func (r *Runner) Handle(ctx context.Context, tenantID string, id uuid.UUID) erro
 	r.held[id] = &hold{lease: run.Lease(), validity: start.Add(r.cfg.LeaseTTL), cancel: cancel}
 	r.mu.Unlock()
 	r.metrics.RunsHeld.Inc()
+	r.notify(id)
 	r.metrics.QueueDelay.Observe(run.QueuedFor.Seconds())
+	// Continue the trace of the request that submitted the run, so that the work of every worker that held
+	// it, before and after a crash or an approval, is in one trace.
+	ctx = propagation.TraceContext{}.Extract(ctx, propagation.MapCarrier{"traceparent": run.Traceparent})
+	ctx, span := tracer.Start(ctx, "run", trace.WithSpanKind(trace.SpanKindConsumer), trace.WithAttributes(
+		attribute.String("execution_id", id.String()), attribute.String("tenant_id", tenantID), attribute.Int64("lease_token", run.LeaseToken)))
+	defer span.End()
 	defer func() {
 		r.mu.Lock()
 		delete(r.held, id)
@@ -169,7 +184,8 @@ func (r *Runner) Handle(ctx context.Context, tenantID string, id uuid.UUID) erro
 		r.metrics.RunsHeld.Dec()
 	}()
 
-	log := r.log.With().Str("tenant_id", tenantID).Stringer("execution_id", id).Logger()
+	log := r.log.With().Str("tenant_id", tenantID).Stringer("execution_id", id).
+		Str("trace_id", span.SpanContext().TraceID().String()).Logger()
 	if err = r.fault(PointClaimed); err != nil {
 		return err
 	}
@@ -185,9 +201,36 @@ func (r *Runner) Handle(ctx context.Context, tenantID string, id uuid.UUID) erro
 	}
 	if run.State.Terminal() {
 		r.metrics.RunsFinished.WithLabelValues(string(run.State)).Inc()
+		r.metrics.RunDuration.WithLabelValues(string(run.State)).Observe(run.UpdatedAt.Sub(run.CreatedAt).Seconds())
 	}
 	log.Info().Str("state", string(run.State)).Str("error_code", run.ErrorCode).Int("steps", run.Steps).Msg("run released")
 	return nil
+}
+
+var tracer = otel.Tracer(config.ServiceName)
+
+// count records what a stored commit did.
+func (r *Runner) count(c *model.Commit) {
+	for i := range c.Calls {
+		call := &c.Calls[i]
+		for kind, n := range map[string]int64{"input": call.Input, "cache_read": call.CacheRead, "cache_write": call.CacheWrite, "output": call.Output} {
+			r.metrics.ModelTokens.WithLabelValues(kind).Add(float64(n))
+		}
+		r.metrics.ModelCost.Add(float64(call.Cost) / 1e9)
+		r.metrics.ModelDuration.WithLabelValues(call.Purpose).Observe(call.Latency.Seconds())
+	}
+	if c.LostCall {
+		r.metrics.ModelCallsLost.Inc()
+	}
+	if c.Action != nil {
+		r.metrics.ToolCalls.WithLabelValues(c.Action.Call.Tool, strings.ToLower(string(c.Action.Call.State))).Inc()
+	}
+}
+
+func (r *Runner) notify(id uuid.UUID) {
+	if r.cfg.Notify != nil {
+		r.cfg.Notify(id)
+	}
 }
 
 func (r *Runner) fault(p Point) error {
@@ -234,6 +277,8 @@ func (r *Runner) advance(ctx context.Context, run *model.Run, log *zerolog.Logge
 	}
 	stepCtx, cancel := context.WithTimeout(ctx, remaining)
 	defer cancel()
+	stepCtx, span := tracer.Start(stepCtx, "step", trace.WithAttributes(attribute.Int("step", run.Steps+1)))
+	defer span.End()
 	start := time.Now()
 	c, err := r.step(stepCtx, run, log)
 	if ctx.Err() != nil {
@@ -262,6 +307,7 @@ func (r *Runner) advance(ctx context.Context, run *model.Run, log *zerolog.Logge
 		kind = c.Step.Kind
 		c.Step.StartedAt = start.UTC()
 	}
+	span.SetName("step " + kind)
 	err = r.commit(ctx, run, c)
 	if errors.Is(err, repository.ErrConflict) {
 		// Another run changed something that this action depends on. The next step checks again.
@@ -277,6 +323,9 @@ func (r *Runner) advance(ctx context.Context, run *model.Run, log *zerolog.Logge
 		return err
 	}
 	r.metrics.StepDuration.WithLabelValues(kind, result).Observe(time.Since(start).Seconds())
+	if result != "done" {
+		span.SetStatus(codes.Error, result)
+	}
 	return nil
 }
 
@@ -311,6 +360,8 @@ func (r *Runner) commit(ctx context.Context, run *model.Run, c *model.Commit) er
 	for attempt := 0; ; attempt++ {
 		err := r.runs.Commit(ctx, run, c, r.cfg.LeaseTTL)
 		if err == nil {
+			r.notify(run.ID)
+			r.count(c)
 			return r.fault(PointAfterCommit)
 		}
 		if errors.Is(err, repository.ErrLeaseLost) || errors.Is(err, repository.ErrInvalidTransition) ||

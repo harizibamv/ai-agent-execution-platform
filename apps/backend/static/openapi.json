@@ -108,7 +108,7 @@
             }
           },
           "429": {
-            "description": "Rate limited; see Retry-After",
+            "description": "Rate limited (RATE_LIMITED; see Retry-After), or the tenant has no quota left (QUOTA_EXCEEDED)",
             "content": {
               "application/json": {
                 "schema": {
@@ -292,6 +292,99 @@
             }
           }
         }
+      }
+    },
+    "/api/v1/executions/{id}/events": {
+      "get": {
+        "operationId": "streamEvents",
+        "summary": "Follow a run's events (server-sent events)",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "Last-Event-ID",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The stream",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                },
+                "example": "id: 7\nevent: approval.requested\ndata: {\"execution_id\":\"0197...\",\"seq\":7,\"type\":\"approval.requested\",\"data\":{\"tool\":\"issue_refund\"},\"at\":\"2026-12-28T15:04:05Z\"}\n\n"
+              }
+            }
+          },
+          "204": {
+            "description": "The run has ended and there are no more events. Do not connect again"
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found, or it belongs to another tenant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limited; see Retry-After",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "description": "Sends all events so far and then new ones, until the run ends. Each message has the event number as id, the event type as event, and an Event as data. After a disconnect, send the last number as Last-Event-ID to continue. The server ends long streams; connect again to continue."
       }
     },
     "/healthz": {
@@ -941,6 +1034,74 @@
           }
         }
       }
+    },
+    "/api/v1/usage": {
+      "get": {
+        "operationId": "getUsage",
+        "summary": "Get the tenant's quota and model usage (operators only)",
+        "responses": {
+          "200": {
+            "description": "Quota and usage",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Usage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limited; see Retry-After",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -1332,6 +1493,76 @@
           "reason": {
             "type": "string",
             "maxLength": 500
+          }
+        }
+      },
+      "Usage": {
+        "type": "object",
+        "properties": {
+          "quota": {
+            "type": "object",
+            "properties": {
+              "max_active_runs": {
+                "type": "integer"
+              },
+              "max_daily_cost_nano_usd": {
+                "type": "integer",
+                "format": "int64"
+              }
+            }
+          },
+          "active_runs": {
+            "type": "integer"
+          },
+          "today": {
+            "type": "object",
+            "description": "Since 00:00 UTC",
+            "properties": {
+              "model_calls": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "tokens": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "cost_nano_usd": {
+                "type": "integer",
+                "format": "int64"
+              }
+            }
+          },
+          "hours": {
+            "type": "array",
+            "description": "The last 24 hours, newest first. Hours without use are left out",
+            "items": {
+              "type": "object",
+              "properties": {
+                "hour": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "model_calls": {
+                  "type": "integer",
+                  "format": "int64"
+                },
+                "tokens": {
+                  "type": "integer",
+                  "format": "int64"
+                },
+                "cost_nano_usd": {
+                  "type": "integer",
+                  "format": "int64"
+                }
+              }
+            }
+          },
+          "updated_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
           }
         }
       }

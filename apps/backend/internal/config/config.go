@@ -50,6 +50,17 @@ type ServerConfig struct {
 	ShutdownTimeout    time.Duration `koanf:"shutdown_timeout" validate:"min=1s"`
 	MaxBodyBytes       int64         `koanf:"max_body_bytes" validate:"min=1024"`
 	CORSAllowedOrigins []string      `koanf:"cors_allowed_origins"`
+	Stream             StreamConfig  `koanf:"stream"`
+}
+
+// StreamConfig is about event streams, which the write and request timeouts do not apply to.
+type StreamConfig struct {
+	MaxOpen      int           `koanf:"max_open" validate:"min=1"` // per process
+	PollInterval time.Duration `koanf:"poll_interval" validate:"min=10ms"`
+	Heartbeat    time.Duration `koanf:"heartbeat" validate:"min=10ms"`
+	WriteTimeout time.Duration `koanf:"write_timeout" validate:"min=10ms"`
+	// MaxDuration bounds how long a stream can outlive its token.
+	MaxDuration time.Duration `koanf:"max_duration" validate:"min=1s"`
 }
 
 type DatabaseConfig struct {
@@ -137,6 +148,9 @@ func defaults() *Config {
 			Port: 18000, InternalPort: 18001,
 			ReadTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second,
 			RequestTimeout: 10 * time.Second, ShutdownTimeout: 25 * time.Second, MaxBodyBytes: 16 << 10,
+			Stream: StreamConfig{
+				MaxOpen: 500, PollInterval: time.Second, Heartbeat: 15 * time.Second, WriteTimeout: 5 * time.Second, MaxDuration: 15 * time.Minute,
+			},
 		},
 		Database: DatabaseConfig{
 			Port: 5432, SSLMode: "require", MaxOpenConns: 20, MinIdleConns: 2,

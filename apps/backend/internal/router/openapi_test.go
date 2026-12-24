@@ -14,6 +14,7 @@ import (
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/database"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/clock"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/idgen"
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/notify"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/telemetry"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/server"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/static"
@@ -23,7 +24,7 @@ func TestOpenAPIMatchesRoutes(t *testing.T) {
 	log := zerolog.Nop()
 	s := &server.Server{Config: &config.Config{}, Logger: &log, DB: &database.Database{}, Metrics: telemetry.NewMetrics()}
 	var routes []string
-	for _, r := range NewAPI(s, nil, clock.System{}, idgen.V7{}).Routes() {
+	for _, r := range NewAPI(s, notify.NewHub(nil), nil, clock.System{}, idgen.V7{}).Routes() {
 		if strings.HasPrefix(r.Method, "echo_") {
 			continue // not-found handlers that Echo adds to groups
 		}

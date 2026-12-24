@@ -24,6 +24,7 @@ import (
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/clock"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/idgen"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/job"
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/notify"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/telemetry"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/llm"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/logger"
@@ -82,7 +83,7 @@ func run(ctx context.Context, args []string) error {
 
 func serve(ctx context.Context, cfg *config.Config, mode string) (err error) {
 	log := logger.New(cfg, mode)
-	stopTracing, err := telemetry.SetupTracing(ctx, cfg, mode)
+	stopTracing, err := telemetry.SetupTracing(ctx, cfg, mode, &log)
 	if err != nil {
 		return err
 	}
@@ -105,19 +106,20 @@ func serve(ctx context.Context, cfg *config.Config, mode string) (err error) {
 		if err != nil {
 			return err
 		}
-		components = append(components, server.HTTP(&cfg.Server, cfg.Server.Port,
-			router.NewAPI(srv, verifier, clock.System{}, idgen.V7{})))
+		hub := notify.NewHub(srv.Redis)
+		components = append(components, hub.Run, server.HTTP(&cfg.Server, cfg.Server.Port,
+			router.NewAPI(srv, hub, verifier, clock.System{}, idgen.V7{})))
 	case "worker":
 		component, err := newWorker(cfg, srv, &log)
 		if err != nil {
 			return err
 		}
-		components = append(components, component)
+		components = append(components, component...)
 	case "scheduler":
 		components = append(components, service.NewScheduler(cfg.Scheduler,
 			repository.NewOutboxRepository(srv.DB), repository.NewMaintenanceRepository(srv.DB),
 			repository.NewRecoveryRepository(srv.DB, clock.System{}, idgen.V7{}),
-			job.NewPublisher(srv.Redis), newRegistry(cfg), clock.System{}, srv.Metrics, &log).Run)
+			repository.NewUsageRepository(srv.DB, clock.System{}), job.NewPublisher(srv.Redis), newRegistry(cfg, srv.Metrics), clock.System{}, srv.Metrics, &log).Run)
 	}
 	log.Info().Msg("started")
 	err = server.Run(ctx, cfg.Server.ShutdownTimeout+5*time.Second, components...)
@@ -125,17 +127,17 @@ func serve(ctx context.Context, cfg *config.Config, mode string) (err error) {
 	return err
 }
 
-func newRegistry(cfg *config.Config) *tools.Registry {
-	return tools.NewRegistry(tools.HTTPServices(external.NewClient(cfg.Services.URL, cfg.Services.Timeout)), cfg.Refunds)
+func newRegistry(cfg *config.Config, metrics *telemetry.Metrics) *tools.Registry {
+	return tools.NewRegistry(tools.HTTPServices(external.NewClient(cfg.Services.URL, cfg.Services.Timeout)), cfg.Refunds).Count(metrics.ToolCalls)
 }
 
-func newWorker(cfg *config.Config, srv *server.Server, log *zerolog.Logger) (server.Component, error) {
+func newWorker(cfg *config.Config, srv *server.Server, log *zerolog.Logger) ([]server.Component, error) {
 	var provider llm.Provider = llm.Fake{Latency: cfg.LLM.FakeLatency}
 	if cfg.LLM.Provider == "anthropic" {
 		provider = llm.NewAnthropic(cfg.LLM.APIKey, cfg.LLM.Model, cfg.LLM.Timeout)
 	}
 	a, err := agent.New(agent.Deps{
-		Provider: llm.Retrying{Provider: provider}, Registry: newRegistry(cfg), Actions: repository.NewActionRepository(srv.DB),
+		Provider: llm.Retrying{Provider: provider}, Registry: newRegistry(cfg, srv.Metrics), Actions: repository.NewActionRepository(srv.DB),
 		Clock: clock.System{}, IDs: idgen.V7{}, ApprovalTTL: cfg.Approvals.TTL,
 	})
 	if err != nil {
@@ -146,11 +148,13 @@ func newWorker(cfg *config.Config, srv *server.Server, log *zerolog.Logger) (ser
 		return nil, fmt.Errorf("create worker id: %w", err)
 	}
 	log.Info().Stringer("worker", owner).Str("model", provider.Model()).Int("concurrency", cfg.Worker.Concurrency).Msg("worker ready")
+	hints := notify.NewPublisher(srv.Redis)
 	r := runner.New(runner.Config{
-		Owner: owner.String(), LeaseTTL: cfg.Worker.LeaseTTL, RenewEvery: cfg.Worker.RenewInterval, RetryDelay: 200 * time.Millisecond,
+		Notify: hints.Notify,
+		Owner:  owner.String(), LeaseTTL: cfg.Worker.LeaseTTL, RenewEvery: cfg.Worker.RenewInterval, RetryDelay: 200 * time.Millisecond,
 	}, repository.NewRunRepository(srv.DB, clock.System{}, idgen.V7{}).ReservingFor(a.CallBudget()), a, srv.Metrics, log)
 	consume := job.NewConsumer(srv.Redis, cfg.Worker.Concurrency, cfg.Server.ShutdownTimeout, log)
-	return func(ctx context.Context) error { return r.Run(ctx, consume) }, nil
+	return []server.Component{hints.Run, func(ctx context.Context) error { return r.Run(ctx, consume) }}, nil
 }
 
 func serveFakes(ctx context.Context, cfg *config.Config) error {

@@ -6,7 +6,7 @@
 | 2 Durable runner | Done, 2026-12-29 |
 | 3 Agent loop | Done, 2026-12-29 |
 | 4 Side effects and approval | Done, 2026-12-29 |
-| 5 Operations | Not started |
+| 5 Operations | Done, 2026-12-29 |
 | 6 Proof | Not started |
 
 ## Rules
@@ -19,7 +19,7 @@
 | R4 | `TestR4_ReadOnlyToolsNeedValidAuthorizedArguments`, `..._SideEffectsNeedADispatchedRecord`, `..._BadRefundProposalsReachNoProvider`, `..._InjectedRefundIsBlockedByThePolicy`, `..._ConcurrentRunsShareOneRefundLimit` | Passing |
 | R5 | `TestR5_*` in `internal/agent`, `internal/repository` and `internal/router` | Passing |
 | R6 | `TestR6_ActiveTimeLimitStopsTheRun`, `..._StepLimitStopsAModelThatNeverFinishes`, `..._TokenAndCostLimitsHoldBeforeEachCall`, `..._ReportedOveruseStopsTheRun`, `..._LostCallsCountWithTheirReservation` | Passing |
-| R7 | `TestR7_ForgedMessageCannotClaimAnotherTenantsRun`, `TestR7_OtherTenantsRunsLookNonexistent`, `TestR7_RowLevelSecurityWithoutTenantFilter` | Passing for the routes that exist |
+| R7 | `TestR7_ForgedMessageCannotClaimAnotherTenantsRun`, `TestR7_OtherTenantsRunsLookNonexistent`, `TestR7_RowLevelSecurityWithoutTenantFilter`, `TestR7_StreamsOfOthersLookNonexistent` | Passing |
 | R8 | `TestR8_SameKeyAndBodyReturnsSameRun`, `..._SameKeyDifferentBodyConflicts`, `..._ConcurrentIdenticalRequestsCreateOneRun`, `..._ExpiredKeyStartsANewRun` | Passing |
 
 ## Milestone 1
@@ -40,7 +40,7 @@ Submission, status, list, authentication, tenant isolation, outbox relay, retent
 | 8 | Migrations on start-up | `migrate` mode | |
 | 9 | Liveness mixed with readiness | `/healthz` and `/readyz` | `TestHealthSeparatesLivenessFromReadiness` |
 | 10 | Bind errors could panic | Typed errors | `TestBindAndValidateReturnsTypedErrors` |
-| 11 | `WriteTimeout` cuts streams | Open: streaming arrives in milestone 5 | |
+| 11 | `WriteTimeout` cuts streams | Every write to a stream has its own deadline | `TestStreamOutlivesTheServerTimeouts` |
 | 12 | New Relic only | OpenTelemetry and Prometheus | |
 
 The ten further problems in section 18 of the design are fixed as well.
@@ -95,3 +95,26 @@ Choices that go beyond the design:
 - One delay or missing item is compensated once: earlier refunds for the same reason lower the limit. Otherwise two runs could each refund 50%.
 - The proposal, the policy check and the call to the provider are separate steps, so there is one place where refunds are decided.
 - The scheduler never declares a missing refund as failed, because its request could still arrive. A person closes such cases.
+
+## Milestone 5
+
+Event stream, tenant quotas, usage per hour with an API for operators, metrics, traces, alerts and a Grafana dashboard.
+
+Checks run: format, vet, golangci-lint, build, govulncheck, all unit and integration tests with the race detector. Each of 9 new guards was removed in turn: 8 made a test fail. The ninth, removing the read deadline of a stream, did nothing because Go already does it, so that line was deleted. The dashboard was opened with live data from 40 runs.
+
+Manual run of the Compose stack: a worker was frozen in the middle of a run. The run was recovered 16 s later, the other worker finished it, and the frozen worker's commit was rejected. All of it is in one trace. The usage records add up to the run's totals, including the lost model call.
+
+Bugs that the tests and the manual run found:
+
+- A stream never sent events whose time was before the run's own. That happens when the clock of the process that writes them is behind. The search now allows a difference of one hour.
+- A stream of a run whose events had been deleted never ended.
+- The first recovery after a start was missing from the graph and the `WorkersCrash` alert, because the counter did not exist before it. Counters used by alerts now start at zero.
+- The `SchedulerSilent` alert fired all the time, because the metric used the label `job`, which Prometheus reserves. A test now forbids reserved labels.
+- Traces never reached the collector, since milestone 1: the exporter does not add `/v1/traces` to the configured address.
+
+Changes to the design:
+
+- A model call without an answer gets its own usage record, so that records always add up.
+- Quotas are 1,000 active runs and 100 USD a day by default, in the `tenants` table. There is no API to change them.
+- Hints to streams come from workers only. After other changes, such as an approval, a stream sees the event at its next look, within one second.
+- `usage_hourly` is never cleaned up.

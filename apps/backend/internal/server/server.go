@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"time"
 
@@ -79,6 +80,15 @@ func Run(ctx context.Context, drainTimeout time.Duration, components ...Componen
 	}
 }
 
+type stoppingKey struct{}
+
+// Stopping returns a channel that is closed when the server begins to shut down. Requests that would
+// otherwise stay open must end then. For other contexts it returns nil, which blocks forever.
+func Stopping(ctx context.Context) <-chan struct{} {
+	c, _ := ctx.Value(stoppingKey{}).(<-chan struct{})
+	return c
+}
+
 // HTTP serves handler on port. On shutdown it stops accepting connections and finishes open requests.
 func HTTP(cfg *config.ServerConfig, port int, handler http.Handler) Component {
 	return func(ctx context.Context) error {
@@ -86,6 +96,9 @@ func HTTP(cfg *config.ServerConfig, port int, handler http.Handler) Component {
 			Addr: fmt.Sprintf(":%d", port), Handler: handler,
 			ReadHeaderTimeout: cfg.ReadTimeout, ReadTimeout: cfg.ReadTimeout,
 			WriteTimeout: cfg.WriteTimeout, IdleTimeout: cfg.IdleTimeout,
+			BaseContext: func(net.Listener) context.Context {
+				return context.WithValue(context.WithoutCancel(ctx), stoppingKey{}, ctx.Done())
+			},
 		}
 		failed := make(chan error, 1)
 		go func() { failed <- srv.ListenAndServe() }()

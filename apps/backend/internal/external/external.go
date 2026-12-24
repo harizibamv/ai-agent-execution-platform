@@ -13,6 +13,9 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
 )
 
 type Item struct {
@@ -182,6 +185,7 @@ func get[T any](ctx context.Context, c *Client, tenantID, path string) (*T, erro
 
 func do[T any](c *Client, req *http.Request, tenantID string) (*T, error) {
 	req.Header.Set(HeaderTenant, tenantID)
+	otel.GetTextMapPropagator().Inject(req.Context(), propagation.HeaderCarrier(req.Header))
 	res, err := c.http.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)

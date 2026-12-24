@@ -12,7 +12,12 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/config"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/auth"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/clock"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/idgen"
@@ -239,6 +244,8 @@ func (a *Agent) act(ctx context.Context, run *model.Run, m *Memory) (*model.Comm
 	return withCall(c, reply.record), err
 }
 
+var tracer = otel.Tracer(config.ServiceName)
+
 type reply struct {
 	*llm.Response
 	record model.LLMCall
@@ -270,12 +277,16 @@ func (a *Agent) call(ctx context.Context, run *model.Run, m *Memory, kind string
 		return nil, &model.Commit{State: model.StateFailed, ErrorCode: code}, nil
 	}
 	start := time.Now()
-	res, err := a.deps.Provider.Complete(ctx, r)
+	callCtx, span := tracer.Start(ctx, "model "+string(r.Purpose), trace.WithAttributes(attribute.String("model", a.deps.Provider.Model())))
+	defer span.End()
+	res, err := a.deps.Provider.Complete(callCtx, r)
 	if err != nil {
+		span.SetStatus(codes.Error, "no usable answer")
 		var e *llm.Error
 		lost := !errors.As(err, &e) || e.Kind == llm.ErrorUnknown
 		return a.failedCall(ctx, m, kind, lost, err)
 	}
+	span.SetAttributes(attribute.Int64("input_tokens", res.Usage.Input), attribute.Int64("output_tokens", res.Usage.Output))
 	return &reply{Response: res, record: model.LLMCall{
 		Model: a.deps.Provider.Model(), Purpose: string(r.Purpose),
 		Input: res.Usage.Input, CacheRead: res.Usage.CacheRead, CacheWrite: res.Usage.CacheWrite, Output: res.Usage.Output,

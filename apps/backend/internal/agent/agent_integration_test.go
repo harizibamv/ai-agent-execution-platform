@@ -5,6 +5,8 @@ package agent_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -14,6 +16,9 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/agent"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/external"
@@ -265,4 +270,64 @@ func TestR6_LostCallsCountWithTheirReservation(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, budget, apptest.Reload(t, h.db, e).Used, "crashes cannot hide usage")
 	assert.Equal(t, model.StateCompleted, h.run(llm.Fake{}, e).State)
+}
+
+// Lost calls cost their whole reservation. The records of a run must add up to its usage in every case.
+func TestLostCallsAreInTheCostRecord(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, fakes.Options{})
+	e := apptest.Submit(t, h.db)
+	h.run(llm.Fake{}, e, func(c *runner.Config) { // the worker dies after the model answered, before the commit
+		c.Fault = func(p runner.Point) error {
+			if p == runner.PointBeforeCommit {
+				return errors.New("crash")
+			}
+			return nil
+		}
+	})
+	h.takeover(e)
+	got := h.run(&scripted{reply: func(n int, _ *llm.Request) (*llm.Response, error) {
+		if n == 1 {
+			return nil, errors.New("connection reset") // it is unknown whether the call was made
+		}
+		return nil, nil
+	}}, e)
+	require.Equal(t, model.StateCompleted, got.State, got.ErrorCode)
+	row := h.db.Strings(t, `SELECT concat_ws(' ', count(*), sum(input_tokens + cache_read_tokens + cache_write_tokens + output_tokens), sum(cost_nano_usd),
+		count(*) FILTER (WHERE purpose = 'lost')) FROM llm_calls WHERE execution_id = $1`, e.ID)
+	assert.Equal(t, []string{fmt.Sprintf("%d %d %d 2", got.ModelCalls, got.Used.Tokens, got.Used.CostNanoUSD)}, row)
+}
+
+func TestOneTraceCoversCrashAndApproval(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder)))
+	h := newRefundHarness(t, fakes.Options{})
+	const traceID = "4bf92f3577b34da6a3ce929d0e0e4736"
+	e := apptest.Submit(t, h.db, forOrder("ord_90"), func(e *model.Execution) { e.Traceparent = "00-" + traceID + "-00f067aa0ba902b7-01" })
+	h.run(llm.Fake{}, e, func(c *runner.Config) {
+		c.Fault = func(p runner.Point) error {
+			if p == runner.PointAfterCommit {
+				return errors.New("crash")
+			}
+			return nil
+		}
+	})
+	h.takeover(e)
+	require.Equal(t, model.StateWaitingForApproval, h.run(llm.Fake{}, e).State)
+	h.decide(e, true)
+	require.Equal(t, model.StateCompleted, h.run(llm.Fake{}, e).State)
+
+	names := map[string]int{}
+	for _, s := range recorder.Ended() {
+		if s.SpanContext().TraceID().String() == traceID {
+			names[s.Name()]++
+			for _, a := range s.Attributes() {
+				assert.NotContains(t, a.Value.String(), "late", "customer text does not belong in a trace")
+			}
+		}
+	}
+	assert.Equal(t, 3, names["run"], "one for each worker that held the run")
+	for _, name := range []string{"step plan", "step act", "step dispatch", "step settle", "model plan", "model act", "tool get_order", "tool issue_refund"} {
+		assert.Positive(t, names[name], "%s in %v", name, names)
+	}
 }

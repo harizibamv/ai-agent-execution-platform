@@ -275,7 +275,7 @@ Before the refund, transaction A checks everything again and changes APPROVED to
 
 **Real provider.** It is used only if `AGENTPLATFORM_LLM__PROVIDER=anthropic` and `ANTHROPIC_API_KEY` are both set. A refusal counts as a failed step. The API's automatic fallback to another model is not used, because that model's price is not covered by the reservation. Claude Opus 5.6 requires 30-day data retention at Anthropic.
 
-**Lost replies.** Only calls that the provider rejected before starting (429 and 5xx) are repeated within a step. After a timeout or a crash the call may have been billed, so its whole reservation counts as used.
+**Lost replies.** Only calls that the provider rejected before starting (429 and 5xx) are repeated within a step. After a timeout or a crash the call may have been billed, so its whole reservation counts as used. It gets its own `llm_calls` row with purpose `lost`, so the records of a run add up to its usage.
 
 **Reserve, then spend.** Before a call, the worst case (counted input plus the output limit) must fit in what remains; the output limit is reduced to fit, or the run stops. The reservation is saved in the *previous* step's commit, so it costs no extra write. If a worker dies during a call, the reservation is counted as spent, so repeated crashes cannot hide usage.
 
@@ -297,7 +297,8 @@ IDs are UUIDv7. Times are `timestamptz` in UTC. Refund amounts are integer paise
 | `approvals` | `id` | tool_call_id (unique), args_hash, required_role, requested_by, decided_by, state, expires_at | (tenant, state, created_at, id); partial on `expires_at` for REQUESTED | 1 year |
 | `llm_calls` | `id` | execution_id, model, tokens, cost, latency | (execution_id) | 90 days |
 | `outbox` | `id` | kind, payload, available_at | (available_at, id) | Deleted after publishing |
-| `tenant_usage` | (tenant, day) | active runs, cost | | 1 year |
+| `tenant_usage` | tenant | active runs and cost of the day, refreshed every 2 s | | One row per tenant |
+| `usage_hourly` | (tenant, hour) | model calls, tokens, cost, counted from `llm_calls` | | Kept |
 
 Notes:
 
@@ -322,6 +323,7 @@ All paths start with `/api/v1`. Tenant and user come from the verified token. An
 | `POST /executions/{id}/pause` and `/resume` | operator | 202 |
 | `GET /approvals?state=` and `GET /approvals/{id}` | support_lead | Proposed action, arguments, hash, evidence, expiry |
 | `POST /approvals/{id}/decision` | support_lead | 200; 403 for the requester; 409 if decided, expired or changed |
+| `GET /usage` | operator | Quotas, active runs, cost of the day and usage per hour of the own tenant |
 
 Outside `/api/v1`: `/healthz` (process only), `/readyz` (PostgreSQL required; Redis reported but not required), `/metrics` (separate internal port), `/docs`.
 
@@ -392,7 +394,7 @@ Untrusted: HTTP input, model output, tool results, order notes, Redis messages. 
 ## 12. Observability
 
 - **Traces:** OpenTelemetry. The trace context is stored on the run, so work before and after a crash or approval belongs to one trace. Local viewer: Jaeger.
-- **Metrics:** Prometheus. Submission latency, queue delay, active runs by state, step and run duration, recoveries and time to resume, fencing rejections, tool calls by result, unresolved operations, approval wait and expiry, tokens and cost, outbox age, pool use. Tenant and run IDs are not metric labels, to bound the number of series; per-tenant figures come from PostgreSQL.
+- **Metrics:** Prometheus. Submission latency, queue delay, active runs by state, step and run duration, recoveries and time from the end of a lease to the requeue, fencing rejections, tool calls by result, unresolved operations, approval wait and expiry, tokens and cost, outbox age, pool use. Tenant and run IDs are not metric labels, to bound the number of series; per-tenant figures come from PostgreSQL.
 - **Logs:** zerolog with `trace_id`, `tenant_id` and `execution_id`.
 - **Audit:** the events, tool call and approval tables are the audit record.
 - **Alerts:** oldest outbox row > 30 s, any unresolved operation > 5 min, recoveries rising, queue delay p99 > 10 s, scheduler heartbeat missing.

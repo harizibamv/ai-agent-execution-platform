@@ -66,12 +66,9 @@ func scanExecution(row pgx.CollectableRow) (*model.Execution, error) {
 func (r *ExecutionRepository) Submit(ctx context.Context, p *SubmitParams) (run *model.Execution, replayed bool, err error) {
 	e := &p.Execution
 	err = r.db.WithTenant(ctx, e.TenantID, func(tx pgx.Tx) error {
-		var known bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM tenants WHERE id = $1)`, e.TenantID).Scan(&known); err != nil {
-			return fmt.Errorf("find tenant: %w", err)
-		}
-		if !known {
-			return ErrUnknownTenant
+		quota, usage, err := tenantUsage(ctx, tx, e.TenantID, e.CreatedAt)
+		if err != nil {
+			return err
 		}
 
 		// Claiming the key comes first: a concurrent request with the same key waits here until this
@@ -90,6 +87,9 @@ func (r *ExecutionRepository) Submit(ctx context.Context, p *SubmitParams) (run 
 			replayed = true
 			run, err = replay(ctx, tx, p)
 			return err
+		}
+		if exceeded := quota.Exceeded(usage); exceeded != "" { // a repeated request is still answered above
+			return QuotaError{Quota: exceeded}
 		}
 
 		if err = insertExecution(ctx, tx, p); err != nil {

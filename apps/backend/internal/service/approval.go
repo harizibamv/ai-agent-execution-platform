@@ -5,8 +5,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/errs"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/auth"
@@ -16,10 +18,11 @@ import (
 
 type ApprovalService struct {
 	approvals *repository.ApprovalRepository
+	wait      *prometheus.HistogramVec
 }
 
-func NewApprovalService(approvals *repository.ApprovalRepository) *ApprovalService {
-	return &ApprovalService{approvals: approvals}
+func NewApprovalService(approvals *repository.ApprovalRepository, wait *prometheus.HistogramVec) *ApprovalService {
+	return &ApprovalService{approvals: approvals, wait: wait}
 }
 
 func (s *ApprovalService) Get(ctx context.Context, who auth.Identity, id uuid.UUID) (*model.Approval, error) {
@@ -67,6 +70,8 @@ func (s *ApprovalService) Decide(ctx context.Context, who auth.Identity, id uuid
 		return nil, errs.WithCode(http.StatusConflict, errs.CodeApprovalDecided, "The approval was already decided")
 	case errors.Is(err, repository.ErrArgsMismatch):
 		return nil, errs.WithCode(http.StatusConflict, errs.CodeApprovalMismatch, "The arguments are not the ones you were shown")
+	case err == nil && a.DecidedAt != nil:
+		s.wait.WithLabelValues(strings.ToLower(string(a.State))).Observe(a.DecidedAt.Sub(a.CreatedAt).Seconds())
 	}
 	return a, err
 }

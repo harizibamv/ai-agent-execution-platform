@@ -11,6 +11,7 @@ import (
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/auth"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/clock"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/idgen"
+	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/notify"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/lib/ratelimit"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/middleware"
 	"github.com/harizibamv/ai-agent-execution-platform/apps/backend/internal/repository"
@@ -29,11 +30,13 @@ func base(s *server.Server) *echo.Echo {
 }
 
 // NewAPI builds the public API.
-func NewAPI(s *server.Server, verifier auth.Verifier, clk clock.Clock, ids idgen.Generator) *echo.Echo {
-	executions := handler.NewExecutionHandler(
-		service.NewExecutionService(repository.NewExecutionRepository(s.DB), repository.NewControlRepository(s.DB, clk, ids),
-			repository.NewActionRepository(s.DB), clk, ids))
-	approvals := handler.NewApprovalHandler(service.NewApprovalService(repository.NewApprovalRepository(s.DB, clk, ids)))
+func NewAPI(s *server.Server, hub *notify.Hub, verifier auth.Verifier, clk clock.Clock, ids idgen.Generator) *echo.Echo {
+	runs := service.NewExecutionService(repository.NewExecutionRepository(s.DB), repository.NewControlRepository(s.DB, clk, ids),
+		repository.NewActionRepository(s.DB), clk, ids)
+	executions := handler.NewExecutionHandler(runs)
+	streams := handler.NewStreamHandler(runs, hub, s.Config.Server.Stream, s.Config.Server.RequestTimeout, s.Metrics.OpenStreams)
+	approvals := handler.NewApprovalHandler(service.NewApprovalService(repository.NewApprovalRepository(s.DB, clk, ids), s.Metrics.ApprovalWait))
+	usage := handler.NewUsageHandler(service.NewUsageService(repository.NewUsageRepository(s.DB, clk)))
 	system := handler.NewSystemHandler(s)
 
 	e := base(s)
@@ -52,17 +55,18 @@ func NewAPI(s *server.Server, verifier auth.Verifier, clk clock.Clock, ids idgen
 	e.GET("/docs", system.Docs)
 	e.GET("/openapi.json", system.OpenAPI)
 
-	v1 := e.Group("/api/v1",
-		middleware.Timeout(s.Config.Server.RequestTimeout),
-		middleware.Authenticate(verifier),
-		middleware.RateLimit(ratelimit.New(s.Redis, s.Config.RateLimit), s.Metrics),
-	)
+	authenticate := middleware.Authenticate(verifier)
+	limitRate := middleware.RateLimit(ratelimit.New(s.Redis, s.Config.RateLimit), s.Metrics)
+	// A stream stays open for longer than any other request may take.
+	e.GET("/api/v1/executions/:id/events", streams.Events, authenticate, limitRate)
+	v1 := e.Group("/api/v1", middleware.Timeout(s.Config.Server.RequestTimeout), authenticate, limitRate)
 	v1.POST("/executions", handler.Handle(http.StatusAccepted, executions.Submit))
 	v1.GET("/executions", handler.Handle(http.StatusOK, executions.List))
 	v1.GET("/executions/:id", handler.Handle(http.StatusOK, executions.Get))
 	v1.POST("/executions/:id/cancel", handler.Handle(http.StatusAccepted, executions.Cancel))
 	v1.POST("/executions/:id/pause", handler.Handle(http.StatusAccepted, executions.Pause))
 	v1.POST("/executions/:id/resume", handler.Handle(http.StatusAccepted, executions.Resume))
+	v1.GET("/usage", handler.Handle(http.StatusOK, usage.Get))
 	v1.GET("/approvals", handler.Handle(http.StatusOK, approvals.List))
 	v1.GET("/approvals/:id", handler.Handle(http.StatusOK, approvals.Get))
 	v1.POST("/approvals/:id/decision", handler.Handle(http.StatusOK, approvals.Decide))

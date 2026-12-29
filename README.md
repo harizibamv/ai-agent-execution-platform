@@ -430,8 +430,3 @@ Eight rules must always hold. Each has tests named after it, listed in [docs/PRO
 - One PostgreSQL, one Redis, no TLS, no alert receiver. Section 17 of the design describes a production setup; it is not built.
 - The load of 3 million orders a day is a design goal. It has not been demonstrated.
 - A refund whose outcome stays unknown is closed by hand, with SQL from the [runbook](docs/RUNBOOK.md).
-
-## 🙏 Credits
-
-- The architecture follows three diagrams by Akshay Shinde (@ConsciousRide). They are not included here, because they are Akshay Shinde's work.
-- The project structure comes from [go-boilerplate](https://github.com/sriniously/go-boilerplate), MIT licence, kept in [LICENSE-go-boilerplate](LICENSE-go-boilerplate).
